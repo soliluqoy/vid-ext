@@ -1,0 +1,1053 @@
+import {
+  assignVideoThumbnails,
+  classifyMedia,
+  deriveTitle,
+  extractMediaIds,
+  parseTotalSize,
+  sanitizeFilename
+} from './shared/media-utils.js';
+
+const MAX_ITEMS_PER_TAB = 60;
+const OFFSCREEN_PATH = 'src/offscreen.html';
+const STORAGE_KEY_MEDIA = 'vidext_tab_media';
+const STORAGE_KEY_PAGE_META = 'vidext_page_meta';
+const STORAGE_KEY_THUMBS = 'vidext_tab_thumbs';
+const STORAGE_KEY_JOBS = 'vidext_jobs';
+
+let tabMediaMap = new Map();       // tabId -> Map<url, MediaItem>
+let tabPageMetaMap = new Map();    // tabId -> { title, thumbnail, favicon, duration, videoSlots }
+let tabThumbByIdMap = new Map();   // tabId -> Map<mediaId, imageUrl> (sniffed from network images)
+let activeJobs = new Map();        // jobId -> JobState
+let trackedDownloads = new Map();  // chromeDownloadId -> { jobId, blobUrl, ruleId }
+let jobRuleIds = new Map();        // jobId -> dnrRuleId
+let nextDnrRuleId = 10001;
+let hydrated = false;
+let creatingOffscreenPromise = null;
+const inspectingUrls = new Set();
+
+async function ensureHydrated() {
+  if (hydrated) return;
+  hydrated = true;
+  try {
+    const data = await chrome.storage.session.get([
+      STORAGE_KEY_MEDIA,
+      STORAGE_KEY_PAGE_META,
+      STORAGE_KEY_THUMBS,
+      STORAGE_KEY_JOBS
+    ]);
+    if (data[STORAGE_KEY_MEDIA]) {
+      for (const [tabIdStr, list] of Object.entries(data[STORAGE_KEY_MEDIA])) {
+        const tabId = Number(tabIdStr);
+        const map = new Map();
+        for (const item of list) map.set(item.url, item);
+        tabMediaMap.set(tabId, map);
+      }
+    }
+    if (data[STORAGE_KEY_PAGE_META]) {
+      for (const [tabIdStr, meta] of Object.entries(data[STORAGE_KEY_PAGE_META])) {
+        tabPageMetaMap.set(Number(tabIdStr), meta);
+      }
+    }
+    if (data[STORAGE_KEY_THUMBS]) {
+      for (const [tabIdStr, entries] of Object.entries(data[STORAGE_KEY_THUMBS])) {
+        tabThumbByIdMap.set(Number(tabIdStr), new Map(entries));
+      }
+    }
+    if (data[STORAGE_KEY_JOBS]) {
+      for (const [jobId, job] of Object.entries(data[STORAGE_KEY_JOBS])) {
+        activeJobs.set(jobId, job);
+      }
+    }
+  } catch {
+    // storage.session may be unavailable in restricted contexts
+  }
+}
+
+let persistTimer = null;
+function schedulePersist() {
+  if (persistTimer) return;
+  persistTimer = setTimeout(async () => {
+    persistTimer = null;
+    try {
+      const serializedMedia = {};
+      for (const [tabId, map] of tabMediaMap.entries()) {
+        serializedMedia[String(tabId)] = Array.from(map.values());
+      }
+      const serializedMeta = {};
+      for (const [tabId, meta] of tabPageMetaMap.entries()) {
+        serializedMeta[String(tabId)] = meta;
+      }
+      const serializedThumbs = {};
+      for (const [tabId, map] of tabThumbByIdMap.entries()) {
+        serializedThumbs[String(tabId)] = Array.from(map.entries());
+      }
+      const serializedJobs = Object.fromEntries(activeJobs.entries());
+      await chrome.storage.session.set({
+        [STORAGE_KEY_MEDIA]: serializedMedia,
+        [STORAGE_KEY_PAGE_META]: serializedMeta,
+        [STORAGE_KEY_THUMBS]: serializedThumbs,
+        [STORAGE_KEY_JOBS]: serializedJobs
+      });
+    } catch {
+      // Ignore transient quota/shutdown errors
+    }
+  }, 150);
+}
+
+function notifyPopup(tabId) {
+  chrome.runtime.sendMessage({
+    target: 'popup',
+    type: 'STATE_UPDATED',
+    tabId
+  }).catch(() => {});
+}
+
+/**
+ * Filter & sort detected items for a tab:
+ * - Hide non-video HLS playlists (subtitles/WebVTT, I-frame trick-play, thumbnails)
+ * - Hide child HLS sub-playlists that belong to a detected Master Playlist on the same tab
+ * - Sort Master Playlists, DASH VOD manifests, and direct videos first
+ */
+function getVisibleItemsForTab(tabId) {
+  const map = tabMediaMap.get(tabId);
+  if (!map) return [];
+
+  const all = Array.from(map.values());
+  const hiddenChildUris = new Set();
+
+  for (const item of all) {
+    if (item.hlsInfo?.type === 'master' && Array.isArray(item.hlsInfo.childUris)) {
+      for (const uri of item.hlsInfo.childUris) {
+        hiddenChildUris.add(uri);
+      }
+    }
+  }
+
+  const pageMeta = tabPageMetaMap.get(tabId) || {};
+  const visible = [];
+
+  for (const item of all) {
+    if (item.dismissed) continue;
+
+    const mediaKind = item.hlsInfo?.mediaKind;
+    if (mediaKind === 'subtitle' || mediaKind === 'iframe' || mediaKind === 'image') {
+      continue;
+    }
+
+    if (item.kind === 'hls' && item.hlsInfo?.type !== 'master' && hiddenChildUris.has(item.url)) {
+      continue;
+    }
+
+    const enriched = {
+      ...item,
+      thumbnail: item.thumbnail || '',
+      favicon: item.favicon || pageMeta.favicon || '',
+      duration:
+        item.duration ||
+        item.hlsInfo?.totalDuration ||
+        item.dashInfo?.totalDuration ||
+        0
+    };
+    visible.push(enriched);
+  }
+
+  const rankItem = (it) => {
+    if (it.kind === 'hls' && it.hlsInfo?.type === 'master') return 0;
+    if (it.kind === 'dash' && it.dashInfo && !it.dashInfo.drmProtected) return 1;
+    if (it.kind === 'video') return 2;
+    if (it.kind === 'hls' && it.hlsInfo?.mediaKind === 'video') return 3;
+    if (it.kind === 'hls' && !it.hlsInfo) return 4;
+    if (it.kind === 'audio' || it.hlsInfo?.mediaKind === 'audio') return 5;
+    return 6;
+  };
+
+  visible.sort((a, b) => (rankItem(a) - rankItem(b)) || (b.detectedAt - a.detectedAt));
+
+  // Combine DOM video slots + network-sniffed thumbnail URLs (keyed by media ID)
+  const netThumbMap = tabThumbByIdMap.get(tabId);
+  const combinedSlots = [...(pageMeta.videoSlots || [])];
+  if (netThumbMap && netThumbMap.size > 0) {
+    for (const imgUrl of netThumbMap.values()) {
+      combinedSlots.push({
+        thumbnail: imgUrl,
+        duration: 0,
+        src: '',
+        title: ''
+      });
+    }
+  }
+
+  // Match each detected video to its own thumbnail/poster & post title
+  const matched = assignVideoThumbnails(visible, combinedSlots, pageMeta.thumbnail || '');
+
+  // Lock any newly matched thumbnail/title onto the stored item so scrolling never overwrites it
+  let lockedAny = false;
+  for (const m of matched) {
+    const stored = map.get(m.url);
+    if (!stored) continue;
+    if (!stored.thumbnail && m.thumbnail) {
+      stored.thumbnail = m.thumbnail;
+      lockedAny = true;
+    }
+    if (m.customPostTitle && !stored.customPostTitle) {
+      stored.title = m.title;
+      stored.customPostTitle = true;
+      lockedAny = true;
+    }
+  }
+  if (lockedAny) schedulePersist();
+
+  return matched;
+}
+
+async function updateBadge(tabId) {
+  if (tabId < 0) return;
+  const count = getVisibleItemsForTab(tabId).length;
+  try {
+    await chrome.action.setBadgeText({
+      tabId,
+      text: count > 0 ? String(count > 99 ? '99+' : count) : ''
+    });
+    if (count > 0) {
+      await chrome.action.setBadgeBackgroundColor({ tabId, color: '#2563eb' });
+      await chrome.action.setBadgeTextColor?.({ tabId, color: '#ffffff' });
+    }
+  } catch {
+    // Tab closed
+  }
+}
+
+async function autoInspectHlsItem(tabId, item) {
+  const key = `hls|${tabId}|${item.url}`;
+  if (inspectingUrls.has(key) || item.hlsInfo) return;
+  inspectingUrls.add(key);
+
+  try {
+    await ensureOffscreenDocument();
+    const ruleId = await installTempRefererRule(item.referer);
+    let response;
+    try {
+      response = await chrome.runtime.sendMessage({
+        target: 'offscreen',
+        type: 'OFFSCREEN_INSPECT_HLS',
+        url: item.url
+      });
+    } finally {
+      await removeTempRefererRule(ruleId);
+    }
+
+    const liveItem = tabMediaMap.get(tabId)?.get(item.url);
+    if (!liveItem) return;
+
+    if (response?.ok && response.playlist) {
+      liveItem.hlsInfo = response.playlist;
+      if (response.playlist.totalDuration > 0) {
+        liveItem.duration = response.playlist.totalDuration;
+      }
+      schedulePersist();
+      await updateBadge(tabId);
+      notifyPopup(tabId);
+    }
+  } catch {
+    // Retryable via Force detection
+  } finally {
+    inspectingUrls.delete(key);
+  }
+}
+
+async function autoInspectDashItem(tabId, item) {
+  const key = `dash|${tabId}|${item.url}`;
+  if (inspectingUrls.has(key) || item.dashInfo) return;
+  inspectingUrls.add(key);
+
+  try {
+    await ensureOffscreenDocument();
+    const ruleId = await installTempRefererRule(item.referer);
+    let response;
+    try {
+      response = await chrome.runtime.sendMessage({
+        target: 'offscreen',
+        type: 'OFFSCREEN_INSPECT_DASH',
+        url: item.url
+      });
+    } finally {
+      await removeTempRefererRule(ruleId);
+    }
+
+    const liveItem = tabMediaMap.get(tabId)?.get(item.url);
+    if (!liveItem) return;
+
+    if (response?.ok && response.info) {
+      liveItem.dashInfo = response.info;
+      if (response.info.totalDuration > 0) {
+        liveItem.duration = response.info.totalDuration;
+      }
+      schedulePersist();
+      await updateBadge(tabId);
+      notifyPopup(tabId);
+    }
+  } catch {
+    // Retryable via Force detection
+  } finally {
+    inspectingUrls.delete(key);
+  }
+}
+
+async function addMediaItem(tabId, candidate) {
+  await ensureHydrated();
+  if (tabId < 0 || !candidate?.url) return;
+
+  let map = tabMediaMap.get(tabId);
+  if (!map) {
+    map = new Map();
+    tabMediaMap.set(tabId, map);
+  }
+
+  const existing = map.get(candidate.url);
+  if (existing) {
+    let changed = false;
+    if (candidate.size > (existing.size || 0)) {
+      existing.size = candidate.size;
+      changed = true;
+    }
+    if (candidate.duration && !existing.duration) {
+      existing.duration = candidate.duration;
+      changed = true;
+    }
+    if (candidate.poster && !existing.thumbnail) {
+      existing.thumbnail = candidate.poster;
+      changed = true;
+    }
+    if (candidate.title && (!existing.title || existing.title === 'media')) {
+      existing.title = candidate.title;
+      changed = true;
+    }
+    if (candidate.referer && !existing.referer) {
+      existing.referer = candidate.referer;
+      changed = true;
+    }
+    if (changed) {
+      schedulePersist();
+      notifyPopup(tabId);
+    }
+    return;
+  }
+
+  if (map.size >= MAX_ITEMS_PER_TAB) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey) map.delete(oldestKey);
+  }
+
+  const pageMeta = tabPageMetaMap.get(tabId) || {};
+  let pageTitle = candidate.title || pageMeta.title || '';
+  let pageUrl = candidate.referer || '';
+  let favicon = pageMeta.favicon || '';
+
+  if (!pageTitle || !pageUrl) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (!pageTitle && tab?.title) pageTitle = tab.title.replace(/^\(\d+\)\s*/, '').trim();
+      if (!pageUrl && tab?.url && /^https?:\/\//i.test(tab.url)) pageUrl = tab.url;
+      if (!favicon && tab?.favIconUrl) favicon = tab.favIconUrl;
+    } catch {
+      // Tab inaccessible
+    }
+  }
+
+  const item = {
+    id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    url: candidate.url,
+    kind: candidate.kind,
+    ext: candidate.ext,
+    mime: candidate.mime,
+    label: candidate.label,
+    size: candidate.size || 0,
+    duration: candidate.duration || 0,
+    title: deriveTitle(pageTitle, candidate.url),
+    referer: pageUrl,
+    thumbnail: candidate.poster || '',
+    favicon,
+    source: candidate.source || 'network',
+    hlsInfo: null,
+    dashInfo: null,
+    dismissed: false,
+    detectedAt: Date.now()
+  };
+
+  map.set(item.url, item);
+  schedulePersist();
+  await updateBadge(tabId);
+  notifyPopup(tabId);
+
+  if (item.kind === 'hls') {
+    autoInspectHlsItem(tabId, item);
+  } else if (item.kind === 'dash') {
+    autoInspectDashItem(tabId, item);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Network Media Sniffer
+// ---------------------------------------------------------------------------
+chrome.webRequest.onHeadersReceived.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    if (details.initiator && details.initiator.startsWith('chrome-extension://')) return;
+
+    const headers = details.responseHeaders || [];
+    let contentType = '';
+    let contentLength = '';
+    let contentRange = '';
+
+    for (const h of headers) {
+      const name = (h.name || '').toLowerCase();
+      if (name === 'content-type') contentType = h.value || '';
+      else if (name === 'content-length') contentLength = h.value || '';
+      else if (name === 'content-range') contentRange = h.value || '';
+    }
+
+    const size = parseTotalSize(contentRange, contentLength);
+    const classified = classifyMedia({
+      url: details.url,
+      contentType,
+      size,
+      statusCode: details.statusCode
+    });
+
+    if (!classified) return;
+
+    addMediaItem(details.tabId, {
+      url: details.url,
+      ...classified,
+      size,
+      source: 'network'
+    });
+  },
+  {
+    urls: ['http://*/*', 'https://*/*'],
+    types: ['media', 'xmlhttprequest', 'other', 'object', 'sub_frame']
+  },
+  ['responseHeaders']
+);
+
+// ---------------------------------------------------------------------------
+// Network Thumbnail Sniffer (maps media IDs -> poster/thumbnail image URLs)
+// ---------------------------------------------------------------------------
+chrome.webRequest.onHeadersReceived.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    if (details.statusCode < 200 || details.statusCode >= 300) return;
+    if (details.initiator && details.initiator.startsWith('chrome-extension://')) return;
+
+    const url = details.url || '';
+    if (/profile_images|profile_banners|avatar|emoji|favicon|sprite/i.test(url)) return;
+
+    const ids = extractMediaIds(url);
+    if (ids.length === 0) return;
+
+    let thumbMap = tabThumbByIdMap.get(details.tabId);
+    if (!thumbMap) {
+      thumbMap = new Map();
+      tabThumbByIdMap.set(details.tabId, thumbMap);
+    }
+
+    const isVideoThumb = /video_thumb|amplify_video_thumb|ext_tw_video_thumb|tweet_video_thumb|poster|thumbnail/i.test(url);
+    let updated = false;
+    for (const id of ids) {
+      // Prefer explicit video-thumb URLs over generic images that happen to share a numeric ID
+      if (!thumbMap.has(id) || isVideoThumb) {
+        if (thumbMap.get(id) !== url) {
+          thumbMap.set(id, url);
+          updated = true;
+        }
+      }
+    }
+
+    if (thumbMap.size > 200) {
+      const oldest = thumbMap.keys().next().value;
+      if (oldest) thumbMap.delete(oldest);
+    }
+
+    if (updated) {
+      schedulePersist();
+      if (tabMediaMap.has(details.tabId)) {
+        notifyPopup(details.tabId);
+      }
+    }
+  },
+  {
+    urls: ['http://*/*', 'https://*/*'],
+    types: ['image']
+  }
+);
+
+// ---------------------------------------------------------------------------
+// Tab Lifecycle Cleanup
+// ---------------------------------------------------------------------------
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  await ensureHydrated();
+  const a = tabMediaMap.delete(tabId);
+  const b = tabPageMetaMap.delete(tabId);
+  tabThumbByIdMap.delete(tabId);
+  if (a || b) schedulePersist();
+});
+
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
+  if (changeInfo.status === 'loading' && changeInfo.url) {
+    await ensureHydrated();
+    const a = tabMediaMap.delete(tabId);
+    const b = tabPageMetaMap.delete(tabId);
+    tabThumbByIdMap.delete(tabId);
+    if (a || b) {
+      schedulePersist();
+      await updateBadge(tabId);
+      notifyPopup(tabId);
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Offscreen Document Management
+// ---------------------------------------------------------------------------
+async function ensureOffscreenDocument() {
+  const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_PATH);
+  if (chrome.runtime.getContexts) {
+    const existing = await chrome.runtime.getContexts({
+      contextTypes: ['OFFSCREEN_DOCUMENT'],
+      documentUrls: [offscreenUrl]
+    });
+    if (existing.length > 0) return;
+  }
+
+  if (creatingOffscreenPromise) {
+    await creatingOffscreenPromise;
+    return;
+  }
+
+  creatingOffscreenPromise = chrome.offscreen.createDocument({
+    url: OFFSCREEN_PATH,
+    reasons: ['BLOBS'],
+    justification: 'Inspect HLS/DASH manifests, download segments, and mux standard MP4 downloads in MV3.'
+  }).catch((err) => {
+    if (!String(err?.message || '').includes('single offscreen document')) {
+      throw err;
+    }
+  }).finally(() => {
+    creatingOffscreenPromise = null;
+  });
+
+  await creatingOffscreenPromise;
+}
+
+// ---------------------------------------------------------------------------
+// Temporary Referer Header Rule (for extension-initiated fetches to CDNs)
+// ---------------------------------------------------------------------------
+async function installTempRefererRule(refererUrl) {
+  if (!refererUrl || !chrome.declarativeNetRequest?.updateSessionRules) return null;
+  try {
+    const parsed = new URL(refererUrl);
+    if (!/^https?:$/i.test(parsed.protocol)) return null;
+    const ruleId = nextDnrRuleId++;
+    if (nextDnrRuleId > 19999) nextDnrRuleId = 10001;
+
+    await chrome.declarativeNetRequest.updateSessionRules({
+      addRules: [
+        {
+          id: ruleId,
+          priority: 1,
+          action: {
+            type: 'modifyHeaders',
+            requestHeaders: [
+              { header: 'Referer', operation: 'set', value: parsed.href },
+              { header: 'Origin', operation: 'set', value: parsed.origin }
+            ]
+          },
+          condition: {
+            tabIds: [-1],
+            resourceTypes: ['xmlhttprequest', 'other']
+          }
+        }
+      ]
+    });
+    return ruleId;
+  } catch {
+    return null;
+  }
+}
+
+async function removeTempRefererRule(ruleId) {
+  if (!ruleId || !chrome.declarativeNetRequest?.updateSessionRules) return;
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [ruleId]
+    });
+  } catch {
+    // Ignore
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Track Chrome Downloads (Direct, HLS, DASH) for Play / Show-in-Folder actions
+// ---------------------------------------------------------------------------
+chrome.downloads.onChanged.addListener(async (delta) => {
+  const entry = trackedDownloads.get(delta.id);
+  if (!entry) return;
+
+  if (delta.state?.current === 'complete' || delta.state?.current === 'interrupted') {
+    trackedDownloads.delete(delta.id);
+    const job = activeJobs.get(entry.jobId);
+    if (job) {
+      if (delta.state.current === 'complete') {
+        job.status = 'complete';
+        job.percent = 100;
+        job.phase = 'Saved';
+        job.bytesPerSec = 0;
+        job.downloadId = delta.id;
+      } else if (job.status !== 'cancelled') {
+        job.status = 'error';
+        job.bytesPerSec = 0;
+        job.error = delta.error?.current || 'Download interrupted';
+      }
+      schedulePersist();
+      notifyPopup(job.tabId);
+    }
+
+    await removeTempRefererRule(entry.ruleId);
+    if (entry.blobUrl) {
+      chrome.runtime.sendMessage({
+        target: 'offscreen',
+        type: 'OFFSCREEN_REVOKE_BLOB',
+        blobUrl: entry.blobUrl
+      }).catch(() => {});
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Download Job Starters (shared by initial trigger and Retry)
+// ---------------------------------------------------------------------------
+async function startHlsJob(message) {
+  await ensureOffscreenDocument();
+  const jobId = `hls-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const ruleId = await installTempRefererRule(message.referer);
+  if (ruleId) jobRuleIds.set(jobId, ruleId);
+
+  const job = {
+    jobId,
+    tabId: message.tabId ?? -1,
+    downloadId: null,
+    title: message.title || 'video',
+    variantLabel: message.variantLabel || '',
+    thumbnail: message.thumbnail || '',
+    favicon: message.favicon || '',
+    duration: message.duration || 0,
+    status: 'downloading',
+    phase: 'Fetching playlist...',
+    downloadedSegments: 0,
+    totalSegments: 0,
+    downloadedBytes: 0,
+    bytesPerSec: 0,
+    percent: 2,
+    error: null,
+    retryPayload: { type: 'DOWNLOAD_HLS', ...message },
+    startedAt: Date.now()
+  };
+  activeJobs.set(jobId, job);
+  schedulePersist();
+  notifyPopup(job.tabId);
+
+  chrome.runtime.sendMessage({
+    target: 'offscreen',
+    type: 'OFFSCREEN_START_HLS',
+    jobId,
+    url: message.url,
+    audioUrl: message.audioUrl || null,
+    width: message.width || 0,
+    height: message.height || 0
+  }).catch(async (err) => {
+    job.status = 'error';
+    job.error = err?.message || 'Failed to start offscreen downloader';
+    await removeTempRefererRule(jobRuleIds.get(jobId));
+    jobRuleIds.delete(jobId);
+    schedulePersist();
+    notifyPopup(job.tabId);
+  });
+
+  return { ok: true, jobId };
+}
+
+async function startDashJob(message) {
+  await ensureOffscreenDocument();
+  const jobId = `dash-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const ruleId = await installTempRefererRule(message.referer);
+  if (ruleId) jobRuleIds.set(jobId, ruleId);
+
+  const job = {
+    jobId,
+    tabId: message.tabId ?? -1,
+    downloadId: null,
+    title: message.title || 'video',
+    variantLabel: message.variantLabel || '',
+    thumbnail: message.thumbnail || '',
+    favicon: message.favicon || '',
+    duration: message.duration || 0,
+    status: 'downloading',
+    phase: 'Fetching DASH manifest...',
+    downloadedSegments: 0,
+    totalSegments: 0,
+    downloadedBytes: 0,
+    bytesPerSec: 0,
+    percent: 2,
+    error: null,
+    retryPayload: { type: 'DOWNLOAD_DASH', ...message },
+    startedAt: Date.now()
+  };
+  activeJobs.set(jobId, job);
+  schedulePersist();
+  notifyPopup(job.tabId);
+
+  chrome.runtime.sendMessage({
+    target: 'offscreen',
+    type: 'OFFSCREEN_START_DASH',
+    jobId,
+    url: message.url,
+    videoRepId: message.videoRepId || null,
+    audioRepId: message.audioRepId || null,
+    audioOnly: Boolean(message.audioOnly)
+  }).catch(async (err) => {
+    job.status = 'error';
+    job.error = err?.message || 'Failed to start DASH downloader';
+    await removeTempRefererRule(jobRuleIds.get(jobId));
+    jobRuleIds.delete(jobId);
+    schedulePersist();
+    notifyPopup(job.tabId);
+  });
+
+  return { ok: true, jobId };
+}
+
+async function startDirectJob(message) {
+  const filename = sanitizeFilename(message.title || 'video', message.ext || 'mp4');
+  const jobId = `dir-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const downloadId = await chrome.downloads.download({
+    url: message.url,
+    filename,
+    conflictAction: 'uniquify'
+  });
+
+  const job = {
+    jobId,
+    tabId: message.tabId ?? -1,
+    downloadId,
+    title: filename,
+    thumbnail: message.thumbnail || '',
+    favicon: message.favicon || '',
+    duration: message.duration || 0,
+    status: 'downloading',
+    phase: 'Downloading...',
+    downloadedBytes: message.size || 0,
+    bytesPerSec: 0,
+    percent: 50,
+    error: null,
+    retryPayload: { type: 'DOWNLOAD_DIRECT', ...message },
+    startedAt: Date.now()
+  };
+  activeJobs.set(jobId, job);
+  trackedDownloads.set(downloadId, { jobId, blobUrl: null, ruleId: null });
+  schedulePersist();
+  notifyPopup(job.tabId);
+  return { ok: true, downloadId, filename, jobId };
+}
+
+// ---------------------------------------------------------------------------
+// Message Router
+// ---------------------------------------------------------------------------
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || message.target !== 'background') return;
+
+  handleBackgroundMessage(message, sender)
+    .then((result) => sendResponse(result))
+    .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+
+  return true;
+});
+
+async function handleBackgroundMessage(message, sender) {
+  await ensureHydrated();
+
+  switch (message.type) {
+    case 'SPA_NAVIGATED': {
+      const tabId = sender.tab?.id;
+      if (typeof tabId === 'number' && tabId >= 0) {
+        tabMediaMap.delete(tabId);
+        tabPageMetaMap.delete(tabId);
+        tabThumbByIdMap.delete(tabId);
+        schedulePersist();
+        await updateBadge(tabId);
+        notifyPopup(tabId);
+      }
+      return { ok: true };
+    }
+
+    case 'PAGE_META_UPDATE': {
+      const tabId = sender.tab?.id;
+      if (typeof tabId === 'number' && tabId >= 0 && message.meta) {
+        const prev = tabPageMetaMap.get(tabId) || {};
+        const incomingSlots = Array.isArray(message.meta.videoSlots) ? message.meta.videoSlots : [];
+        tabPageMetaMap.set(tabId, {
+          title: message.meta.title || prev.title || '',
+          thumbnail: message.meta.thumbnail || prev.thumbnail || '',
+          favicon: message.meta.favicon || prev.favicon || sender.tab?.favIconUrl || '',
+          duration: message.meta.duration || prev.duration || 0,
+          videoSlots: incomingSlots.length > 0 ? incomingSlots : (prev.videoSlots || [])
+        });
+        schedulePersist();
+        notifyPopup(tabId);
+      }
+      return { ok: true };
+    }
+
+    case 'DOM_MEDIA_FOUND': {
+      const tabId = sender.tab?.id;
+      if (typeof tabId === 'number' && tabId >= 0 && Array.isArray(message.items)) {
+        for (const raw of message.items) {
+          const classified = classifyMedia({
+            url: raw.url,
+            contentType: raw.mime || '',
+            size: 0,
+            statusCode: 200
+          });
+          if (classified) {
+            await addMediaItem(tabId, {
+              url: raw.url,
+              ...classified,
+              duration: raw.duration || 0,
+              poster: raw.poster || '',
+              title: raw.title || sender.tab?.title || '',
+              referer: sender.tab?.url || '',
+              source: 'dom'
+            });
+          }
+        }
+      }
+      return { ok: true };
+    }
+
+    case 'GET_TAB_STATE': {
+      const tabId = message.tabId;
+      const items = getVisibleItemsForTab(tabId);
+      const jobs = Array.from(activeJobs.values())
+        .sort((a, b) => b.startedAt - a.startedAt)
+        .slice(0, 12);
+      return { ok: true, items, jobs };
+    }
+
+    case 'DISMISS_MEDIA_ITEM': {
+      const map = tabMediaMap.get(message.tabId);
+      const item = map?.get(message.url);
+      if (item) {
+        item.dismissed = true;
+        schedulePersist();
+        await updateBadge(message.tabId);
+        notifyPopup(message.tabId);
+      }
+      return { ok: true };
+    }
+
+    case 'CLEAR_TAB_MEDIA': {
+      tabMediaMap.delete(message.tabId);
+      schedulePersist();
+      await updateBadge(message.tabId);
+      notifyPopup(message.tabId);
+      return { ok: true };
+    }
+
+    case 'CLEAR_COMPLETED_JOBS': {
+      for (const [id, job] of activeJobs.entries()) {
+        if (job.status !== 'downloading') {
+          activeJobs.delete(id);
+        }
+      }
+      schedulePersist();
+      notifyPopup(message.tabId ?? -1);
+      return { ok: true };
+    }
+
+    case 'RESCAN_TAB': {
+      const tabId = message.tabId;
+      try {
+        await chrome.tabs.sendMessage(tabId, { target: 'content', type: 'SCAN_DOM' });
+      } catch {
+        // Content script unavailable on restricted pages
+      }
+      const map = tabMediaMap.get(tabId);
+      if (map) {
+        for (const item of map.values()) {
+          if (item.kind === 'hls' && !item.hlsInfo) autoInspectHlsItem(tabId, item);
+          if (item.kind === 'dash' && !item.dashInfo) autoInspectDashItem(tabId, item);
+        }
+      }
+      return { ok: true, items: getVisibleItemsForTab(tabId) };
+    }
+
+    case 'DOWNLOAD_DIRECT':
+      return startDirectJob(message);
+
+    case 'DOWNLOAD_HLS':
+      return startHlsJob(message);
+
+    case 'DOWNLOAD_DASH':
+      return startDashJob(message);
+
+    case 'RETRY_JOB': {
+      const oldJob = activeJobs.get(message.jobId);
+      if (!oldJob?.retryPayload) return { ok: false, error: 'Cannot retry this job' };
+      const payload = oldJob.retryPayload;
+      activeJobs.delete(message.jobId);
+      if (payload.type === 'DOWNLOAD_HLS') return startHlsJob(payload);
+      if (payload.type === 'DOWNLOAD_DASH') return startDashJob(payload);
+      if (payload.type === 'DOWNLOAD_DIRECT') return startDirectJob(payload);
+      return { ok: false, error: 'Unsupported retry job type' };
+    }
+
+    case 'CANCEL_JOB': {
+      const job = activeJobs.get(message.jobId);
+      if (job) {
+        job.status = 'cancelled';
+        job.phase = 'Cancelled';
+        job.bytesPerSec = 0;
+        if (job.downloadId) {
+          chrome.downloads.cancel(job.downloadId).catch(() => {});
+        }
+        schedulePersist();
+        notifyPopup(job.tabId);
+      }
+      const ruleId = jobRuleIds.get(message.jobId);
+      if (ruleId) {
+        jobRuleIds.delete(message.jobId);
+        await removeTempRefererRule(ruleId);
+      }
+      chrome.runtime.sendMessage({
+        target: 'offscreen',
+        type: 'OFFSCREEN_CANCEL_JOB',
+        jobId: message.jobId
+      }).catch(() => {});
+      return { ok: true };
+    }
+
+    case 'DISMISS_JOB': {
+      const job = activeJobs.get(message.jobId);
+      const tabId = job?.tabId ?? -1;
+      activeJobs.delete(message.jobId);
+      schedulePersist();
+      notifyPopup(tabId);
+      return { ok: true };
+    }
+
+    case 'OPEN_DOWNLOAD': {
+      if (typeof message.downloadId === 'number') {
+        await chrome.downloads.open(message.downloadId);
+      }
+      return { ok: true };
+    }
+
+    case 'SHOW_DOWNLOAD': {
+      if (typeof message.downloadId === 'number') {
+        chrome.downloads.show(message.downloadId);
+      }
+      return { ok: true };
+    }
+
+    case 'SHOW_DOWNLOADS_FOLDER': {
+      chrome.downloads.showDefaultFolder();
+      return { ok: true };
+    }
+
+    // ---- Messages from Offscreen Document ----
+    case 'HLS_PROGRESS': {
+      const job = activeJobs.get(message.jobId);
+      if (job && job.status === 'downloading') {
+        job.phase = message.phase || job.phase;
+        job.downloadedSegments = message.downloadedSegments ?? job.downloadedSegments;
+        job.totalSegments = message.totalSegments ?? job.totalSegments;
+        job.downloadedBytes = message.downloadedBytes ?? job.downloadedBytes;
+        job.bytesPerSec = message.bytesPerSec ?? job.bytesPerSec;
+        job.percent = message.percent ?? job.percent;
+        schedulePersist();
+        notifyPopup(job.tabId);
+      }
+      return { ok: true };
+    }
+
+    case 'HLS_READY': {
+      const job = activeJobs.get(message.jobId);
+      const ruleId = jobRuleIds.get(message.jobId);
+      jobRuleIds.delete(message.jobId);
+      await removeTempRefererRule(ruleId);
+
+      if (!job || job.status === 'cancelled') {
+        chrome.runtime.sendMessage({
+          target: 'offscreen',
+          type: 'OFFSCREEN_REVOKE_BLOB',
+          blobUrl: message.blobUrl
+        }).catch(() => {});
+        return { ok: true };
+      }
+
+      const filename = sanitizeFilename(job.title, message.containerExt || 'mp4');
+      job.phase = 'Saving file...';
+      job.percent = 99;
+      job.bytesPerSec = 0;
+      job.filename = filename;
+      job.title = filename;
+      job.downloadedBytes = message.totalBytes || job.downloadedBytes;
+      schedulePersist();
+      notifyPopup(job.tabId);
+
+      try {
+        const downloadId = await chrome.downloads.download({
+          url: message.blobUrl,
+          filename,
+          conflictAction: 'uniquify'
+        });
+        job.downloadId = downloadId;
+        trackedDownloads.set(downloadId, {
+          jobId: job.jobId,
+          blobUrl: message.blobUrl,
+          ruleId: null
+        });
+      } catch (err) {
+        job.status = 'error';
+        job.error = err?.message || 'Chrome could not save the file';
+        chrome.runtime.sendMessage({
+          target: 'offscreen',
+          type: 'OFFSCREEN_REVOKE_BLOB',
+          blobUrl: message.blobUrl
+        }).catch(() => {});
+        schedulePersist();
+        notifyPopup(job.tabId);
+      }
+      return { ok: true };
+    }
+
+    case 'HLS_ERROR': {
+      const job = activeJobs.get(message.jobId);
+      const ruleId = jobRuleIds.get(message.jobId);
+      jobRuleIds.delete(message.jobId);
+      await removeTempRefererRule(ruleId);
+
+      if (job && job.status !== 'cancelled') {
+        job.status = 'error';
+        job.bytesPerSec = 0;
+        job.error = message.error || 'Download failed';
+        job.encrypted = Boolean(message.encrypted);
+        schedulePersist();
+        notifyPopup(job.tabId);
+      }
+      return { ok: true };
+    }
+
+    default:
+      return { ok: false, error: `Unknown message type: ${message.type}` };
+  }
+}

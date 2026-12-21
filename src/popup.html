@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>VidExt</title>
+    <link rel="stylesheet" href="./popup.css" />
+  </head>
+  <body>
+    <nav id="filter-bar" class="filter-bar hidden" aria-label="Filter media">
+      <div class="filter-group">
+        <button class="filter-pill active" data-filter="all">All</button>
+        <button class="filter-pill" data-filter="video">Video</button>
+        <button class="filter-pill" data-filter="audio">Audio</button>
+      </div>
+      <button id="btn-download-all" class="btn-download-all hidden" title="Download all visible media">
+        Download all
+      </button>
+    </nav>
+
+    <main class="main" id="main-scroll">
+      <section id="media-list" class="card-stack"></section>
+
+      <section id="jobs-list" class="card-stack"></section>
+
+      <section id="helper-card" class="helper-card">
+        <div class="helper-top">
+          <strong class="helper-title">Can't see the media you're looking for?</strong>
+          <button id="btn-dismiss-helper" class="ghost-x" title="Dismiss" aria-label="Dismiss">&times;</button>
+        </div>
+        <p class="helper-text">
+          Start playing the video (and skip ads if any) to help Chrome detect the stream.
+        </p>
+        <div class="helper-actions">
+          <button id="btn-force-detect" class="btn-outline">Force detection</button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="toolbar">
+      <div class="toolbar-left">
+        <img src="../icons/icon32.png" alt="" width="18" height="18" class="toolbar-logo" />
+        <span class="toolbar-brand">VidExt</span>
+        <span class="toolbar-meta" id="toolbar-count">0 detected</span>
+      </div>
+      <div class="toolbar-right">
+        <button id="btn-open-folder" class="tool-btn" title="Open Downloads folder" aria-label="Open Downloads folder">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" width="16" height="16">
+            <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3.4l1.6 1.8H16A1.5 1.5 0 0 1 17.5 7.3v7.2A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5v-9Z" />
+          </svg>
+        </button>
+        <button id="btn-clear-all" class="tool-btn" title="Clear detected & completed list" aria-label="Clear list">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" width="16" height="16">
+            <path d="M3.5 5.5h13M8 5.5V4a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5m-6.5 0 .7 10a1.5 1.5 0 0 0 1.5 1.5h4.6a1.5 1.5 0 0 0 1.5-1.5l.7-10" stroke-linecap="round" />
+          </svg>
+        </button>
+        <button id="btn-theme" class="tool-btn" title="Toggle light / dark theme" aria-label="Toggle theme">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" width="16" height="16">
+            <circle cx="10" cy="10" r="6.5" />
+            <path d="M10 3.5v13a6.5 6.5 0 0 0 0-13Z" fill="currentColor" stroke="none" />
+          </svg>
+        </button>
+      </div>
+    </footer>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <script type="module" src="./popup.js"></script>
+  </body>
+</html>
