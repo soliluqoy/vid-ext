@@ -1,0 +1,3 @@
+[submodule "vendor/violentmonkey"]
+	path = vendor/violentmonkey
+	url = https://github.com/violentmonkey/violentmonkey.git

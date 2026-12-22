@@ -17,10 +17,23 @@ A lightweight, pure client-side Chrome Manifest V3 extension that detects and do
 - **Strict DRM / Encryption handling**: Automatically flags encrypted HLS (`#EXT-X-KEY`), DRM-protected DASH (`<ContentProtection>`), and live streams as unsupported.
 
 ## Install in Chrome (Load Unpacked)
+
+### Standalone VidExt (includes native Telegram Media Downloader)
 1. Open Chrome and navigate to `chrome://extensions`.
 2. Turn on **Developer mode** (top-right toggle).
 3. Click **Load unpacked** and select `c:\zsolusi\vid-ext`.
 4. Pin **VidExt** to your Chrome toolbar.
+
+### Combined Build (VidExt + Violentmonkey + Telegram Media Downloader)
+```powershell
+npm run build
+```
+Then load `c:\zsolusi\vid-ext\dist` as an unpacked extension in `chrome://extensions`.
+- The **Userscripts** button (`</>`) in VidExt's popup toolbar opens the integrated **Violentmonkey** dashboard (`options/index.html`).
+- `src/userscripts/tel_download.js` (from `zsolusi/telegram-media-downloader`, GPLv3) is injected natively on `web.telegram.org`, `webk.telegram.org`, and `webz.telegram.org`, and also exposed at `userscripts/tel_download.user.js`.
+- Violentmonkey's `sw.js` and VidExt's classic background bundle share one MV3 service worker (`sw-combined.js`) and one offscreen document (`offscreen/index.html`).
+
+> To skip rebuilding Violentmonkey after it has already been built into `vendor/violentmonkey/dist-mv3`, run `node scripts/build.mjs --no-vm-build`.
 
 ## Record an authorized tab
 

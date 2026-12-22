@@ -262,8 +262,20 @@ async function init() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab) {
     currentTabId = tab.id;
-    isTelegram = tab.url?.startsWith('https://web.telegram.org/');
+    isTelegram = /^https:\/\/(web|webk|webz)\.telegram\.org\//.test(tab.url || '');
     if (isTelegram) initTelegram(tab.id);
+    const btnUserscripts = document.getElementById('btn-userscripts');
+    if (btnUserscripts) {
+      const vmDashboardUrl = chrome.runtime.getURL('options/index.html');
+      fetch(vmDashboardUrl, { method: 'HEAD' }).then((res) => {
+        if (res.ok) {
+          btnUserscripts.classList.remove('hidden');
+          btnUserscripts.addEventListener('click', () => {
+            chrome.tabs.create({ url: vmDashboardUrl });
+          });
+        }
+      }).catch(() => {});
+    }
     if (canRecordTab(tab) && chrome.tabCapture) {
       const record = document.getElementById('record-tab');
       record.classList.remove('hidden');

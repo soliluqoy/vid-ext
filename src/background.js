@@ -8,7 +8,12 @@ import {
 } from './shared/media-utils.js';
 
 const MAX_ITEMS_PER_TAB = 60;
-const OFFSCREEN_PATH = 'src/offscreen.html';
+const OFFSCREEN_PATH = globalThis.__VIDEXT_OFFSCREEN_PATH__ || 'src/offscreen.html';
+const TELEGRAM_ORIGINS = new Set([
+  'https://web.telegram.org',
+  'https://webk.telegram.org',
+  'https://webz.telegram.org'
+]);
 const STORAGE_KEY_MEDIA = 'vidext_tab_media';
 const STORAGE_KEY_PAGE_META = 'vidext_page_meta';
 const STORAGE_KEY_THUMBS = 'vidext_tab_thumbs';
@@ -392,8 +397,8 @@ async function addMediaItem(tabId, candidate) {
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0) return;
-    // Telegram's viewer owns the transfer, including any local stream URLs.
-    if (details.initiator === 'https://web.telegram.org') return;
+    // Telegram's native downloader handles its own transfers, including local stream URLs.
+    if (TELEGRAM_ORIGINS.has(details.initiator)) return;
     if (details.initiator && details.initiator.startsWith('chrome-extension://')) return;
 
     const headers = details.responseHeaders || [];
@@ -438,7 +443,7 @@ chrome.webRequest.onHeadersReceived.addListener(
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0) return;
-    if (details.initiator === 'https://web.telegram.org') return;
+    if (TELEGRAM_ORIGINS.has(details.initiator)) return;
     if (details.statusCode < 200 || details.statusCode >= 300) return;
     if (details.initiator && details.initiator.startsWith('chrome-extension://')) return;
 
@@ -529,7 +534,7 @@ async function ensureOffscreenDocument() {
 
   creatingOffscreenPromise = chrome.offscreen.createDocument({
     url: OFFSCREEN_PATH,
-    reasons: ['BLOBS'],
+    reasons: globalThis.__VIDEXT_OFFSCREEN_REASONS__ || ['BLOBS'],
     justification: 'Inspect HLS/DASH manifests, download segments, and mux standard MP4 downloads in MV3.'
   }).catch((err) => {
     if (!String(err?.message || '').includes('single offscreen document')) {

@@ -1,0 +1,7 @@
+node_modules/
+dist/
+vendor/violentmonkey/node_modules/
+vendor/violentmonkey/dist/
+vendor/violentmonkey/dist-mv3/
+vendor/violentmonkey/tmp/
+*.log
