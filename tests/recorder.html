@@ -1,0 +1,89 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>VidExt recorder test</title>
+<body>
+<script type="module">
+  // Run the real recorder UI with a moving canvas and generated audio.
+  // Only the extension API and stream acquisition are simulated.
+  const html = await (await fetch('../src/recorder.html')).text();
+  const page = new DOMParser().parseFromString(html, 'text/html');
+  document.head.insertAdjacentHTML('beforeend', '<base href="../src/">');
+  document.head.append(...page.querySelectorAll('link'));
+  document.body.replaceChildren(...page.body.children);
+  const result = document.createElement('pre');
+  result.id = 'result';
+  result.textContent = 'Click Start recording to run the test.';
+  document.body.append(result);
+  history.replaceState(null, '', location.pathname + location.search + '#12');
+  let navigate;
+  let stream;
+  let tone;
+  let animation;
+  const target = { id: 12, status: 'complete', active: true, url: 'https://example.org/' };
+  window.chrome.tabs = {
+    get: async id => id === 12 ? target : null,
+    onUpdated: { addListener(fn) { navigate = fn; } },
+    onRemoved: { addListener() {} }
+  };
+  window.chrome.storage = { local: { get: async () => ({}) } };
+  window.chrome.tabCapture = {
+    getMediaStreamId: async ({ targetTabId }) => targetTabId === 12 ? 'test' : ''
+  };
+  navigator.mediaDevices.getUserMedia = async ({ audio, video }) => {
+    if ([audio, video].some(c => c.mandatory.chromeMediaSourceId !== 'test')) throw Error('Incorrect source');
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 180;
+    const ctx = canvas.getContext('2d');
+    let frame = 0;
+    animation = setInterval(() => {
+      ctx.fillStyle = frame++ % 2 ? 'cyan' : 'purple';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }, 50);
+    stream = canvas.captureStream(20);
+    tone = new AudioContext();
+    const oscillator = tone.createOscillator();
+    const output = tone.createMediaStreamDestination();
+    const volume = tone.createGain();
+    volume.gain.value = 0.03;
+    oscillator.connect(volume).connect(output);
+    oscillator.start();
+    stream.addTrack(output.stream.getAudioTracks()[0]);
+    return stream;
+  };
+  await import('../src/recorder.js');
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const check = condition => { if (!condition) throw Error(document.getElementById('state').textContent); };
+  document.getElementById('start').addEventListener('click', async () => {
+    try {
+      const pause = document.getElementById('pause');
+      const save = document.getElementById('save');
+      const clock = document.getElementById('clock');
+      await wait(1300);
+      check(!pause.hidden && clock.textContent !== '00:00');
+      pause.click();
+      const paused = clock.textContent;
+      await wait(1100);
+      check(clock.textContent === paused && pause.textContent === 'Resume');
+      pause.click();
+      await wait(1100);
+      check(clock.textContent !== paused);
+      if (location.search === '?navigate') navigate(12, { status: 'loading' });
+      else document.getElementById('stop').click();
+      for (let i = 0; i < 30 && save.hidden; i++) await wait(100);
+      check(!save.hidden && stream.getTracks().every(t => t.readyState === 'ended'));
+      const blob = await (await fetch(save.href)).blob();
+      check(blob.type === 'video/webm' && blob.size > 1000);
+      for (let i = 0; i < 20 && !document.querySelector('video').videoWidth; i++) await wait(50);
+      check(document.querySelector('video').videoWidth === 320);
+      const reason = location.search === '?navigate' ? 'Source tab navigated.' : 'Recording stopped.';
+      check(document.getElementById('note').textContent.startsWith(reason));
+      result.textContent = 'PASS';
+    } catch (err) {
+      result.textContent = 'FAIL ' + err.message;
+    } finally {
+      clearInterval(animation);
+      await tone?.close();
+    }
+  });
+</script>

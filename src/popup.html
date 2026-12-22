@@ -19,6 +19,13 @@
     </nav>
 
     <main class="main" id="main-scroll">
+      <section id="telegram-card" class="helper-card hidden">
+        <strong class="helper-title">Telegram Web</strong>
+        <p id="telegram-status" class="helper-text" role="status">Checking the video viewer…</p>
+        <div class="helper-actions">
+          <button id="telegram-download" class="btn-download hidden">Download with Telegram</button>
+        </div>
+      </section>
       <section id="media-list" class="card-stack"></section>
 
       <section id="jobs-list" class="card-stack"></section>
@@ -44,6 +51,7 @@
         <span class="toolbar-meta" id="toolbar-count">0 detected</span>
       </div>
       <div class="toolbar-right">
+        <button id="record-tab" class="btn-outline hidden">Record tab</button>
         <button id="btn-open-folder" class="tool-btn" title="Open Downloads folder" aria-label="Open Downloads folder">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" width="16" height="16">
             <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3.4l1.6 1.8H16A1.5 1.5 0 0 1 17.5 7.3v7.2A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5v-9Z" />

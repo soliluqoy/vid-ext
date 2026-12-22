@@ -392,6 +392,8 @@ async function addMediaItem(tabId, candidate) {
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0) return;
+    // Telegram's viewer owns the transfer, including any local stream URLs.
+    if (details.initiator === 'https://web.telegram.org') return;
     if (details.initiator && details.initiator.startsWith('chrome-extension://')) return;
 
     const headers = details.responseHeaders || [];
@@ -436,6 +438,7 @@ chrome.webRequest.onHeadersReceived.addListener(
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0) return;
+    if (details.initiator === 'https://web.telegram.org') return;
     if (details.statusCode < 200 || details.statusCode >= 300) return;
     if (details.initiator && details.initiator.startsWith('chrome-extension://')) return;
 

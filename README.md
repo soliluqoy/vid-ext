@@ -22,9 +22,29 @@ A lightweight, pure client-side Chrome Manifest V3 extension that detects and do
 3. Click **Load unpacked** and select `c:\zsolusi\vid-ext`.
 4. Pin **VidExt** to your Chrome toolbar.
 
+## Record an authorized tab
+
+Reload the extension and accept the new Chrome `tabCapture` permission if prompted. On a fully loaded HTTP or HTTPS page you have permission to record, open VidExt and select **Record tab**. Check the site shown in the separate recorder window, then select **Start recording**. Chrome captures the visible tab content and its audio, including other sounds in that tab. The microphone and other tabs are excluded.
+
+Use **Pause** and **Resume** as needed. **Stop** ends capture and opens a preview. Select **Save WebM** and confirm the download before closing the window. Recordings are held locally in memory. Changing the page URL, reloading, closing the source tab or reaching about 256 MiB stops recording. Closing the recorder discards unsaved data.
+
+This records playback in real time. Browser-protected content may appear blank. The recorder is unavailable on Telegram, where VidExt uses the viewer controls below.
+
+## Telegram Web video downloads
+
+After installing or reloading VidExt, refresh [Telegram Web](https://web.telegram.org/). Open a video in the full media viewer in Web A or Web K. With Telegram's download control visible, open VidExt and select **Download with Telegram**. Return to Telegram to choose a quality if prompted and check progress.
+
+VidExt activates the viewer's existing download control once. Telegram handles the transfer, filename and any quality choices. The extension's regular URL scanner, batch downloads and queue do not handle Telegram Web videos. VidExt does not read MTProto traffic or fetch local stream URLs.
+
+If the button is missing, show the viewer controls and reopen VidExt. Protected videos, hidden controls and unsupported viewer layouts won't offer the shortcut. If a request has no effect, use Telegram's own Download button directly.
+
 ## Run Tests
 Requires Node.js 20+:
 
 ```powershell
 node --test tests/*.test.js
 ```
+
+For the Telegram viewer checks, serve the repository locally with `python3 -m http.server 8000 --bind 127.0.0.1` and open `/tests/telegram.html` on that server in Chromium. Expect **PASS**. These tests use simulated viewer controls and a mock extension port. They do not contact Telegram.
+
+On the same local server, open `/tests/recorder.html` and click **Start recording**. Repeat at `/tests/recorder.html?navigate` for automatic stop. Each test generates a picture and a quiet tone, checks pause and resume, and should show **PASS** with a playable WebM preview. Chrome's extension and tab capture APIs are simulated in these tests.

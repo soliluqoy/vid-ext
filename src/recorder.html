@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>VidExt · Tab recorder</title>
+    <link rel="stylesheet" href="./popup.css">
+    <link rel="stylesheet" href="./recorder.css">
+  </head>
+  <body>
+    <header class="toolbar">
+      <div class="toolbar-left">
+        <img src="../icons/icon32.png" width="20" height="20" alt="">
+        <strong>VidExt · Tab recorder</strong>
+      </div>
+      <output id="clock">00:00</output>
+    </header>
+    <main>
+      <div id="origin"></div>
+      <video muted playsinline></video>
+      <div class="controls">
+        <strong id="state" role="status">Checking tab…</strong>
+        <button id="start" class="btn-download" disabled>Start recording</button>
+        <button id="pause" class="btn-outline" hidden>Pause</button>
+        <button id="stop" class="btn-download" hidden>Stop</button>
+        <a id="save" class="btn-download" hidden>Save WebM</a>
+      </div>
+      <p id="note">Record this tab’s picture and sound only with permission. No microphone. Keep this window open until you save.</p>
+    </main>
+    <script type="module" src="./recorder.js"></script>
+  </body>
+</html>

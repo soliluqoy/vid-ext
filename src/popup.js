@@ -1,3 +1,4 @@
+import { canRecordTab } from './shared/capture.js';
 import {
   formatBytes,
   formatSpeed,
@@ -5,6 +6,7 @@ import {
 } from './shared/media-utils.js';
 
 let currentTabId = null;
+let isTelegram = false;
 let currentItems = [];
 let currentJobs = [];
 let activeFilter = 'all'; // 'all' | 'video' | 'audio'
@@ -225,12 +227,61 @@ function itemMatchesFilter(item) {
   return activeFilter === 'audio' ? isAudio : !isAudio;
 }
 
+function initTelegram(tabId) {
+  elHelperCard.classList.add('hidden');
+  document.getElementById('telegram-card').classList.remove('hidden');
+  const status = document.getElementById('telegram-status');
+  const button = document.getElementById('telegram-download');
+  const messages = {
+    open: 'Open a video in the Telegram media viewer, then reopen VidExt.',
+    unavailable: 'No available Download button. Show the viewer controls and reopen VidExt. Some videos cannot be saved.',
+    ready: 'Telegram will handle the current video. Choose a quality in Telegram if prompted.',
+    changed: 'The video or its controls changed. Reopen VidExt to check again.',
+    requested: 'Download requested. Check Telegram for quality options or progress.'
+  };
+  const port = chrome.tabs.connect(tabId, { name: 'telegram-viewer', frameId: 0 });
+  port.onMessage.addListener((state) => {
+    status.textContent = messages[state];
+    button.classList.toggle('hidden', state !== 'ready');
+  });
+  port.onDisconnect.addListener(() => {
+    button.classList.add('hidden');
+    status.textContent = chrome.runtime.lastError
+      ? 'Reload Telegram Web and reopen VidExt to connect.'
+      : messages.changed;
+  });
+  button.addEventListener('click', () => {
+    button.disabled = true;
+    port.postMessage('download');
+  });
+}
+
 async function init() {
   await initTheme();
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab) {
     currentTabId = tab.id;
+    isTelegram = tab.url?.startsWith('https://web.telegram.org/');
+    if (isTelegram) initTelegram(tab.id);
+    if (canRecordTab(tab) && chrome.tabCapture) {
+      const record = document.getElementById('record-tab');
+      record.classList.remove('hidden');
+      record.addEventListener('click', async () => {
+        record.disabled = true;
+        try {
+          await chrome.windows.create({
+            url: chrome.runtime.getURL(`src/recorder.html#${tab.id}`),
+            type: 'popup',
+            width: 500,
+            height: 510
+          });
+        } catch (err) {
+          record.disabled = false;
+          showToast(err.message);
+        }
+      });
+    }
   }
 
   for (const btn of elFilterBar.querySelectorAll('.filter-pill')) {
@@ -295,9 +346,9 @@ async function refreshState() {
   if (currentTabId === null) return;
   const res = await sendBg({ type: 'GET_TAB_STATE', tabId: currentTabId });
   if (!res?.ok) return;
-  currentItems = res.items || [];
+  currentItems = isTelegram ? [] : (res.items || []);
   currentJobs = res.jobs || [];
-  elToolbarCount.textContent = `${currentItems.length} detected`;
+  elToolbarCount.textContent = isTelegram ? 'Telegram viewer' : `${currentItems.length} detected`;
   elFilterBar.classList.toggle('hidden', currentItems.length < 2);
   renderMedia();
   renderJobs();

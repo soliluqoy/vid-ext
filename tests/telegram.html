@@ -1,0 +1,92 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Telegram viewer smoke tests</title>
+<div id="fixture"></div>
+<pre id="result">Running…</pre>
+<script>
+  // Stand in for a popup port. The selectors, visibility and hit tests run in
+  // the real browser DOM with no account, network access or extension needed.
+  let connect;
+  const chrome = {
+    runtime: { id: 'test', onConnect: { addListener(fn) { connect = fn; } } }
+  };
+</script>
+<script src="../src/telegram.js"></script>
+<script>
+  const fixture = document.getElementById('fixture');
+  const result = document.getElementById('result');
+  let clicks = 0;
+  const events = [];
+  for (const type of ['click', 'mousedown']) {
+    fixture.addEventListener(type, () => {
+      events.push(type);
+      clicks++;
+    });
+  }
+
+  const webA = `
+    <div id="MediaViewer">
+      <div class="MediaViewerActions"><button><i class="icon-download"></i>Save</button></div>
+      <div class="MediaViewerSlide--active"><video></video></div>
+      <div class="MediaViewerSlide"><video></video></div>
+    </div>`;
+  const webK = `
+    <div class="media-viewer-whole active">
+      <div class="media-viewer-buttons">
+        <button class="quality-download-options-button-menu">Save</button>
+      </div>
+      <div class="media-viewer-mover center"><video></video></div>
+    </div>`;
+
+  function check(name, html, expected, change) {
+    fixture.innerHTML = html;
+    clicks = 0;
+    const states = [];
+    let receive;
+    connect({
+      name: 'telegram-viewer',
+      sender: { id: chrome.runtime.id },
+      postMessage(state) { states.push(state); },
+      onMessage: {
+        addListener(fn) { receive = fn; },
+        removeListener(fn) { if (fn === receive) receive = null; }
+      }
+    });
+    if (clicks) throw new Error(name + ': unexpected automatic click');
+    change?.();
+    receive?.('download');
+    receive?.('download');
+    if (states.join(',') !== expected || clicks !== Number(expected.endsWith('requested'))) {
+      throw new Error(name + ': states=' + states + ', clicks=' + clicks);
+    }
+  }
+
+  try {
+    check('Web A', webA, 'ready,requested');
+    check('Web K', webK, 'ready,requested');
+    const webAEvent = matchMedia('(pointer: coarse)').matches ? 'click' : 'mousedown';
+    const webKEvent = 'ontouchstart' in window ? 'mousedown' : 'click';
+    if (events.join(',') !== [webAEvent, webKEvent].join(',')) throw new Error('Wrong activation event');
+    check('chat only', '<video></video><button>Download</button>', 'open');
+    check('inactive slide', webA.replace('--active', ''), 'open');
+    check('ambiguous', webA + webK, 'open');
+    check('cancel spinner', webA.replace('icon-download', 'spinner'), 'unavailable');
+    check('protected', webK.replace('whole active', 'whole active no-forwards'), 'unavailable');
+    check('disabled', webA.replace('<button', '<button disabled'), 'unavailable');
+    check('transparent', webK.replace('<button', '<button style="opacity:0"'), 'unavailable');
+    check('covered', webA + '<div style="position:fixed;inset:0"></div>', 'unavailable');
+    check('permissions changed', webK, 'ready,changed', () => {
+      fixture.querySelector('button').classList.add('hide');
+    });
+    check('video replaced', webA, 'ready,changed', () => {
+      fixture.querySelector('video').replaceWith(document.createElement('video'));
+    });
+    check('source changed', webK, 'ready,changed', () => {
+      fixture.querySelector('video').src = 'data:video/mp4,';
+    });
+    result.textContent = 'PASS';
+  } catch (error) {
+    result.textContent = 'FAIL ' + error.message;
+    throw error;
+  }
+</script>
