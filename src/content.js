@@ -8,6 +8,7 @@
  */
 
 (() => {
+  const api = globalThis.browser?.runtime ? globalThis.browser : chrome;
   const MAX_CACHED_SLOTS = 80;
   const reportedUrls = new Set();
   const seenSlots = new Map(); // slotKey -> { thumbnail, duration, width, height, src, title, seenAt }
@@ -150,7 +151,7 @@
       reportedUrls.clear();
       seenSlots.clear();
       lastMetaSignature = '';
-      chrome.runtime.sendMessage({
+      api.runtime.sendMessage({
         target: 'background',
         type: 'SPA_NAVIGATED',
         url: window.location.href
@@ -252,7 +253,7 @@
     }
 
     if (found.length > 0) {
-      chrome.runtime.sendMessage({
+      api.runtime.sendMessage({
         target: 'background',
         type: 'DOM_MEDIA_FOUND',
         items: found
@@ -270,7 +271,7 @@
 
     if (force || sig !== lastMetaSignature) {
       lastMetaSignature = sig;
-      chrome.runtime.sendMessage({
+      api.runtime.sendMessage({
         target: 'background',
         type: 'PAGE_META_UPDATE',
         meta: {
@@ -309,11 +310,12 @@
     });
   }
 
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || message.target !== 'content') return;
     if (message.type === 'SCAN_DOM') {
       reportedUrls.clear();
       collectMediaAndMeta(true);
+      if (globalThis.browser?.runtime) return Promise.resolve({ ok: true });
       sendResponse({ ok: true });
     }
   });

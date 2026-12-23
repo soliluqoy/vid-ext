@@ -1,6 +1,6 @@
-# VidExt — Media, HLS & DASH Downloader (Chrome MV3)
+# VidExt — Media, HLS & DASH Downloader (Chrome MV3 & Firefox MV2)
 
-A lightweight, pure client-side Chrome Manifest V3 extension that detects and downloads standard, **non-DRM** web media directly inside Chrome — with **no backend server** required.
+A lightweight, pure client-side browser extension for **Chrome (MV3)** and **Firefox (MV2)** that detects and downloads standard, **non-DRM** web media directly inside your browser — with **no backend server** required.
 
 ## Features
 - **Automatic media detection** via `chrome.webRequest` (network traffic) and deep DOM + open Shadow DOM scanning (`<video>`, `<audio>`, `<source>`).
@@ -20,19 +20,42 @@ A lightweight, pure client-side Chrome Manifest V3 extension that detects and do
 
 ### Combined build (VidExt + Violentmonkey + Telegram Media Downloader)
 ```powershell
-npm run build
+npm run build          # Chrome MV3 -> dist/
+npm run build:firefox  # Firefox MV2 -> dist-firefox/
+npm run build:all      # Both Chrome & Firefox
 ```
 1. Open `chrome://extensions` and enable **Developer mode**.
 2. Disable any old standalone VidExt loaded from `C:\zsolusi\vid-ext`. The root contains only the build template `manifest.base.json`.
 3. **Load unpacked** from `C:\zsolusi\vid-ext\dist` only, or click **Reload** on the existing combined extension. Pin it and refresh open pages.
 
+## Install in Firefox
+
+### Temporary install (local testing)
+```powershell
+npm run build:firefox
+```
+1. Open `about:debugging#/runtime/this-firefox`.
+2. Click **Load Temporary Add-on…** and select `C:\zsolusi\vid-ext\dist-firefox\manifest.json`.
+3. Pin **VidExt** to the toolbar. Use the toolbar button for the popup, the sidebar icon to dock VidExt in Firefox's sidebar, or right-click the toolbar icon → **Settings** to open Violentmonkey.
+
+> **Note:** Tab recording (`tabCapture`) is Chrome-only and is hidden automatically in Firefox. All media/HLS/DASH detection, muxing, sidebar mode, Violentmonkey userscripts, and Telegram Web downloads work in Firefox.
+
+### Self-distributed signed `.xpi` (unlisted on AMO)
+To package a signed `.xpi` that any Firefox user can install in one click without Developer Mode or a public store listing:
+```powershell
+$env:VIDEXT_GECKO_ID = "vidext@yourdomain.com"   # optional; defaults to manifest.base.json
+npm run build:firefox
+npx web-ext sign --source-dir dist-firefox --channel unlisted --api-key <AMO_JWT_ISSUER> --api-secret <AMO_JWT_SECRET>
+```
+Set `VIDEXT_FIREFOX_UPDATE_URL` before building if you also want self-hosted automatic updates via `updates.json`.
+
 The toolbar shows a green count for active downloads, otherwise a red dot for unresolved failures, otherwise a blue dot for downloadable media on this tab. Clear or retry failed jobs to dismiss the warning. Media counts appear in the popup.
 
-- The trash button clears completed downloads from the list without deleting files or detected media. Access Violentmonkey through Chrome’s **Extension options**.
+- The trash button clears completed downloads from the list without deleting files or detected media. Access Violentmonkey through Chrome’s **Extension options** or Firefox's toolbar context menu (**Settings**).
 - `src/userscripts/tel_download.js` (from `zsolusi/telegram-media-downloader`, GPLv3) is injected natively on `web.telegram.org`, `webk.telegram.org`, and `webz.telegram.org`, and also exposed at `userscripts/tel_download.user.js`.
-- Violentmonkey's `sw.js` and VidExt's classic background bundle share one MV3 service worker (`sw-combined.js`) and one offscreen document (`offscreen/index.html`).
+- In Chrome MV3, Violentmonkey's `sw.js` and VidExt share one service worker (`sw-combined.js`) and one offscreen document (`offscreen/index.html`). In Firefox MV2, they share one persistent background page (`background-combined.html`) with in-process HLS/DASH muxing.
 
-> To skip rebuilding Violentmonkey after it has already been built into `vendor/violentmonkey/dist-mv3`, run `node scripts/build.mjs --no-vm-build`.
+> To skip rebuilding Violentmonkey after it has already been built into `vendor/violentmonkey/dist-mv3` (Chrome) or `vendor/violentmonkey/dist` (Firefox), run `node scripts/build.mjs --target=all --no-vm-build`.
 
 ## Record an authorized tab
 

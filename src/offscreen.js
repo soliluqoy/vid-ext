@@ -3,48 +3,45 @@ import { parseM3u8 } from './shared/hls-parser.js';
 import { isIsoBmff, looksLikeTextPayload, muxFmp4Streams } from './shared/mp4-muxer.js';
 import { remuxTsToMp4 } from './shared/ts-remuxer.js';
 
+const api = globalThis.browser?.runtime ? globalThis.browser : chrome;
 const CONCURRENCY = 4;
 const MAX_RETRIES = 2;
 
 const activeControllers = new Map(); // jobId -> AbortController
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (!message || message.target !== 'offscreen') return;
-
+function dispatchOffscreenMessage(message) {
   switch (message.type) {
     case 'OFFSCREEN_INSPECT_HLS':
-      inspectHls(message.url)
-        .then((playlist) => sendResponse({ ok: true, playlist }))
-        .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
-      return true;
+      return inspectHls(message.url, message.ruleId)
+        .then((playlist) => ({ ok: true, playlist }))
+        .catch((err) => ({ ok: false, error: err?.message || String(err) }));
 
     case 'OFFSCREEN_INSPECT_DASH':
-      inspectDash(message.url)
-        .then((info) => sendResponse({ ok: true, info }))
-        .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
-      return true;
+      return inspectDash(message.url, message.ruleId)
+        .then((info) => ({ ok: true, info }))
+        .catch((err) => ({ ok: false, error: err?.message || String(err) }));
 
     case 'OFFSCREEN_START_HLS':
-      sendResponse({ ok: true });
       runHlsDownload({
+        ruleId: message.ruleId,
         jobId: message.jobId,
         playlistUrl: message.url,
         audioUrl: message.audioUrl || null,
         width: message.width || 0,
         height: message.height || 0
       });
-      return false;
+      return { ok: true };
 
     case 'OFFSCREEN_START_DASH':
-      sendResponse({ ok: true });
       runDashDownload({
+        ruleId: message.ruleId,
         jobId: message.jobId,
         manifestUrl: message.url,
         videoRepId: message.videoRepId || null,
         audioRepId: message.audioRepId || null,
         audioOnly: Boolean(message.audioOnly)
       });
-      return false;
+      return { ok: true };
 
     case 'OFFSCREEN_CANCEL_JOB':
     case 'OFFSCREEN_CANCEL_HLS': {
@@ -53,8 +50,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         controller.abort();
         activeControllers.delete(message.jobId);
       }
-      sendResponse({ ok: true });
-      return false;
+      return { ok: true };
     }
 
     case 'OFFSCREEN_REVOKE_BLOB':
@@ -65,16 +61,39 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           // Ignore invalid URL
         }
       }
-      sendResponse({ ok: true });
-      return false;
+      return { ok: true };
 
     default:
-      return false;
+      return undefined;
   }
-});
+}
 
-async function fetchText(url, signal) {
-  const res = await fetch(url, { credentials: 'include', signal });
+if (globalThis.__VIDEXT_IN_PROCESS_OFFSCREEN__) {
+  globalThis.__VIDEXT_OFFSCREEN_DISPATCH__ = dispatchOffscreenMessage;
+  globalThis.__VIDEXT_RESOLVE_OFFSCREEN__?.(dispatchOffscreenMessage);
+} else {
+  api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (!message || message.target !== 'offscreen') return;
+    const result = dispatchOffscreenMessage(message);
+    if (result && typeof result.then === 'function') {
+      if (globalThis.browser?.runtime) return result;
+      result.then(sendResponse);
+      return true;
+    }
+    if (result !== undefined) {
+      if (globalThis.browser?.runtime) return Promise.resolve(result);
+      sendResponse(result);
+    }
+    return false;
+  });
+}
+
+function mediaHeaders(ruleId) {
+  return globalThis.__VIDEXT_IN_PROCESS_OFFSCREEN__ && ruleId ? { 'X-VidExt-Rule': ruleId } : {};
+}
+
+async function fetchText(url, { signal, ruleId }) {
+  const res = await fetch(url, { credentials: 'include', headers: mediaHeaders(ruleId), signal });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} while fetching manifest`);
   }
@@ -82,12 +101,12 @@ async function fetchText(url, signal) {
   return { text, finalUrl: res.url || url };
 }
 
-async function fetchBinaryWithRetry(url, byteRange, signal) {
+async function fetchBinaryWithRetry(url, byteRange, { signal, ruleId }) {
   let lastErr;
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     try {
-      const headers = {};
+      const headers = mediaHeaders(ruleId);
       if (byteRange && Number.isFinite(byteRange.start) && Number.isFinite(byteRange.end)) {
         headers.Range = `bytes=${byteRange.start}-${byteRange.end}`;
       }
@@ -118,8 +137,8 @@ async function fetchBinaryWithRetry(url, byteRange, signal) {
   throw lastErr || new Error('Segment download failed');
 }
 
-async function inspectHls(url) {
-  const { text, finalUrl } = await fetchText(url);
+async function inspectHls(url, ruleId) {
+  const { text, finalUrl } = await fetchText(url, { ruleId });
   const parsed = parseM3u8(text, finalUrl);
 
   if (parsed.type === 'master') {
@@ -131,7 +150,7 @@ async function inspectHls(url) {
 
     if (!encrypted && parsed.variants.length > 0) {
       try {
-        const probe = await fetchText(parsed.variants[0].uri);
+        const probe = await fetchText(parsed.variants[0].uri, { ruleId });
         const child = parseM3u8(probe.text, probe.finalUrl);
         if (child.type === 'media') {
           totalDuration = child.totalDuration || 0;
@@ -173,8 +192,8 @@ async function inspectHls(url) {
   };
 }
 
-async function inspectDash(url) {
-  const { text, finalUrl } = await fetchText(url);
+async function inspectDash(url, ruleId) {
+  const { text, finalUrl } = await fetchText(url, { ruleId });
   const parsed = parseDashMpd(text, finalUrl);
 
   // Return compact metadata (exclude huge segment URL arrays from session storage)
@@ -206,13 +225,19 @@ async function inspectDash(url) {
 }
 
 function sendBackground(payload) {
-  chrome.runtime.sendMessage({ target: 'background', ...payload }).catch(() => {});
+  const msg = { target: 'background', ...payload };
+  if (typeof globalThis.__VIDEXT_BACKGROUND_DISPATCH__ === 'function') {
+    Promise.resolve(globalThis.__VIDEXT_BACKGROUND_DISPATCH__(msg)).catch(() => {});
+    return;
+  }
+  api.runtime.sendMessage(msg).catch(() => {});
 }
 
-async function downloadSegmentList({ initSegment, segments }, signal, onChunkDone) {
+async function downloadSegmentList({ initSegment, segments }, request, onChunkDone) {
+  const { signal } = request;
   const chunks = [];
   if (initSegment) {
-    const initData = await fetchBinaryWithRetry(initSegment.url, initSegment.byteRange, signal);
+    const initData = await fetchBinaryWithRetry(initSegment.url, initSegment.byteRange, request);
     if (looksLikeTextPayload(initData)) {
       throw new Error('Server returned text/HTML instead of media data.');
     }
@@ -231,7 +256,7 @@ async function downloadSegmentList({ initSegment, segments }, signal, onChunkDon
       if (idx >= total) break;
 
       const seg = segments[idx];
-      const data = await fetchBinaryWithRetry(seg.url, seg.byteRange, signal);
+      const data = await fetchBinaryWithRetry(seg.url, seg.byteRange, request);
       if (idx === 0 && looksLikeTextPayload(data)) {
         throw new Error('This playlist contains text/subtitles rather than media data.');
       }
@@ -276,10 +301,11 @@ function createProgressReporter(jobId, totalChunks, label) {
   };
 }
 
-async function runHlsDownload({ jobId, playlistUrl, audioUrl, width, height }) {
+async function runHlsDownload({ jobId, ruleId, playlistUrl, audioUrl, width, height }) {
   const controller = new AbortController();
   activeControllers.set(jobId, controller);
   const { signal } = controller;
+  const request = { signal, ruleId };
 
   try {
     sendBackground({
@@ -289,7 +315,7 @@ async function runHlsDownload({ jobId, playlistUrl, audioUrl, width, height }) {
       percent: 2
     });
 
-    let { text, finalUrl } = await fetchText(playlistUrl, signal);
+    let { text, finalUrl } = await fetchText(playlistUrl, request);
     let parsed = parseM3u8(text, finalUrl);
     let resolvedAudioUrl = audioUrl;
     let resolvedWidth = width;
@@ -311,7 +337,7 @@ async function runHlsDownload({ jobId, playlistUrl, audioUrl, width, height }) {
       if (!resolvedWidth && best.width) resolvedWidth = best.width;
       if (!resolvedHeight && best.height) resolvedHeight = best.height;
 
-      ({ text, finalUrl } = await fetchText(best.uri, signal));
+      ({ text, finalUrl } = await fetchText(best.uri, request));
       parsed = parseM3u8(text, finalUrl);
     }
 
@@ -337,7 +363,7 @@ async function runHlsDownload({ jobId, playlistUrl, audioUrl, width, height }) {
     let audioPlaylist = null;
     if (resolvedAudioUrl) {
       try {
-        const audioRes = await fetchText(resolvedAudioUrl, signal);
+        const audioRes = await fetchText(resolvedAudioUrl, request);
         const parsedAudio = parseM3u8(audioRes.text, audioRes.finalUrl);
         if (
           parsedAudio.type === 'media' &&
@@ -364,8 +390,8 @@ async function runHlsDownload({ jobId, playlistUrl, audioUrl, width, height }) {
     );
 
     const [videoChunks, audioChunks] = await Promise.all([
-      downloadSegmentList(parsed, signal, reporter.onChunkDone),
-      audioPlaylist ? downloadSegmentList(audioPlaylist, signal, reporter.onChunkDone) : Promise.resolve(null)
+      downloadSegmentList(parsed, request, reporter.onChunkDone),
+      audioPlaylist ? downloadSegmentList(audioPlaylist, request, reporter.onChunkDone) : Promise.resolve(null)
     ]);
 
     if (signal.aborted) return;
@@ -439,10 +465,11 @@ async function runHlsDownload({ jobId, playlistUrl, audioUrl, width, height }) {
   }
 }
 
-async function runDashDownload({ jobId, manifestUrl, videoRepId, audioRepId, audioOnly }) {
+async function runDashDownload({ jobId, ruleId, manifestUrl, videoRepId, audioRepId, audioOnly }) {
   const controller = new AbortController();
   activeControllers.set(jobId, controller);
   const { signal } = controller;
+  const request = { signal, ruleId };
 
   try {
     sendBackground({
@@ -452,7 +479,7 @@ async function runDashDownload({ jobId, manifestUrl, videoRepId, audioRepId, aud
       percent: 2
     });
 
-    const { text, finalUrl } = await fetchText(manifestUrl, signal);
+    const { text, finalUrl } = await fetchText(manifestUrl, request);
     const parsed = parseDashMpd(text, finalUrl);
 
     if (parsed.drmProtected) {
@@ -494,8 +521,8 @@ async function runDashDownload({ jobId, manifestUrl, videoRepId, audioRepId, aud
     );
 
     const [videoChunks, audioChunks] = await Promise.all([
-      videoTrack ? downloadSegmentList(videoTrack, signal, reporter.onChunkDone) : Promise.resolve(null),
-      compatibleAudio ? downloadSegmentList(compatibleAudio, signal, reporter.onChunkDone) : Promise.resolve(null)
+      videoTrack ? downloadSegmentList(videoTrack, request, reporter.onChunkDone) : Promise.resolve(null),
+      compatibleAudio ? downloadSegmentList(compatibleAudio, request, reporter.onChunkDone) : Promise.resolve(null)
     ]);
 
     if (signal.aborted) return;

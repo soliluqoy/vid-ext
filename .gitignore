@@ -1,5 +1,7 @@
 node_modules/
 dist/
+dist-firefox/
+web-ext-artifacts/
 vendor/violentmonkey/node_modules/
 vendor/violentmonkey/dist/
 vendor/violentmonkey/dist-mv3/

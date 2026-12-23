@@ -6,6 +6,8 @@ import {
   sanitizeFilename
 } from './shared/media-utils.js';
 
+const api = globalThis.browser?.runtime ? globalThis.browser : chrome;
+
 let currentTabId = null;
 let isTelegram = false;
 let currentItems = [];
@@ -39,12 +41,12 @@ function showToast(msg) {
 }
 
 function sendBg(payload) {
-  return chrome.runtime.sendMessage({ target: 'background', ...payload });
+  return api.runtime.sendMessage({ target: 'background', ...payload });
 }
 
 async function initTheme() {
   try {
-    const data = await chrome.storage.local.get('vidext_theme');
+    const data = await api.storage.local.get('vidext_theme');
     const theme = data.vidext_theme === 'dark' ? 'dark' : 'light';
     document.documentElement.setAttribute('data-theme', theme);
   } catch {
@@ -54,22 +56,27 @@ async function initTheme() {
 
 function initSidebar(tab) {
   if (!document.body.classList.contains('sidepanel')) {
-    elBtnSidebar.addEventListener('click', async () => {
-      try {
-        await chrome.sidePanel.open({ windowId: tab.windowId });
-        window.close();
-      } catch (err) {
-        showToast(err.message || 'Could not open side panel');
-      }
+    if (!api.sidePanel?.open && !api.sidebarAction?.open) {
+      elBtnSidebar.classList.add('hidden');
+      return;
+    }
+    elBtnSidebar.addEventListener('click', () => {
+      // Firefox sidebarAction.open() must be invoked synchronously inside the click handler.
+      const openPromise = api.sidePanel?.open
+        ? api.sidePanel.open({ windowId: tab.windowId })
+        : api.sidebarAction.open();
+      Promise.resolve(openPromise)
+        .then(() => window.close())
+        .catch((err) => showToast(err?.message || 'Could not open side panel'));
     });
     return;
   }
 
   // Rebind tab-specific controls, including recording and Telegram, on navigation.
-  chrome.tabs.onActivated.addListener(({ windowId, tabId }) => {
+  api.tabs.onActivated.addListener(({ windowId, tabId }) => {
     if (windowId === tab.windowId && tabId !== tab.id) location.reload();
   });
-  chrome.tabs.onUpdated.addListener((id, change) => {
+  api.tabs.onUpdated.addListener((id, change) => {
     if (id === tab.id && change.status === 'complete') location.reload();
   });
 }
@@ -137,29 +144,94 @@ function createThumbElement({ thumbnail, favicon, duration }) {
   return wrap;
 }
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function createSvgNode(tag, attrs = {}) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+  return node;
+}
+
 function createPlaceholderIcon() {
   const div = document.createElement('div');
   div.className = 'thumb-placeholder';
-  div.innerHTML = `<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="5" width="18" height="14" rx="2.5"/><polygon points="10,9 15.5,12 10,15" fill="currentColor" stroke="none"/></svg>`;
+  const svg = createSvgNode('svg', {
+    viewBox: '0 0 24 24',
+    width: 26,
+    height: 26,
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.6'
+  });
+  svg.append(
+    createSvgNode('rect', { x: 3, y: 5, width: 18, height: 14, rx: '2.5' }),
+    createSvgNode('polygon', { points: '10,9 15.5,12 10,15', fill: 'currentColor', stroke: 'none' })
+  );
+  div.appendChild(svg);
   return div;
 }
 
-function createIconSvg(kind) {
+function createIconElement(kind) {
   switch (kind) {
-    case 'edit':
-      return `<svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M13.5 3.5a2 2 0 0 1 2.8 2.8L7.2 15.4 3.5 16.5l1.1-3.7 8.9-9.3Z" stroke-linejoin="round"/></svg>`;
-    case 'copy':
-      return `<svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="7" y="7" width="9" height="9" rx="1.5"/><path d="M4 13V5.5A1.5 1.5 0 0 1 5.5 4H13"/></svg>`;
-    case 'download':
-      return `<svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 3.5v9m0 0-3.5-3.5M10 12.5l3.5-3.5M4 16h12" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
-    case 'play':
-      return `<svg viewBox="0 0 20 20" width="12" height="12" fill="currentColor"><polygon points="5,3.5 16.5,10 5,16.5"/></svg>`;
-    case 'folder':
-      return `<svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3.2l1.6 1.8H16A1.5 1.5 0 0 1 17.5 7.3v7.2A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5v-9Z"/></svg>`;
-    case 'trash':
-      return `<svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 5.5h12M8 5.5V4h4v1.5m-5.5 0 .6 10h5.8l.6-10" stroke-linecap="round"/></svg>`;
+    case 'edit': {
+      const svg = createSvgNode('svg', {
+        viewBox: '0 0 20 20', width: 13, height: 13, fill: 'none', stroke: 'currentColor', 'stroke-width': '1.7'
+      });
+      svg.appendChild(createSvgNode('path', {
+        d: 'M13.5 3.5a2 2 0 0 1 2.8 2.8L7.2 15.4 3.5 16.5l1.1-3.7 8.9-9.3Z',
+        'stroke-linejoin': 'round'
+      }));
+      return svg;
+    }
+    case 'copy': {
+      const svg = createSvgNode('svg', {
+        viewBox: '0 0 20 20', width: 13, height: 13, fill: 'none', stroke: 'currentColor', 'stroke-width': '1.7'
+      });
+      svg.append(
+        createSvgNode('rect', { x: 7, y: 7, width: 9, height: 9, rx: '1.5' }),
+        createSvgNode('path', { d: 'M4 13V5.5A1.5 1.5 0 0 1 5.5 4H13' })
+      );
+      return svg;
+    }
+    case 'download': {
+      const svg = createSvgNode('svg', {
+        viewBox: '0 0 20 20', width: 13, height: 13, fill: 'none', stroke: 'currentColor', 'stroke-width': '2'
+      });
+      svg.appendChild(createSvgNode('path', {
+        d: 'M10 3.5v9m0 0-3.5-3.5M10 12.5l3.5-3.5M4 16h12',
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round'
+      }));
+      return svg;
+    }
+    case 'play': {
+      const svg = createSvgNode('svg', {
+        viewBox: '0 0 20 20', width: 12, height: 12, fill: 'currentColor'
+      });
+      svg.appendChild(createSvgNode('polygon', { points: '5,3.5 16.5,10 5,16.5' }));
+      return svg;
+    }
+    case 'folder': {
+      const svg = createSvgNode('svg', {
+        viewBox: '0 0 20 20', width: 13, height: 13, fill: 'none', stroke: 'currentColor', 'stroke-width': '1.8'
+      });
+      svg.appendChild(createSvgNode('path', {
+        d: 'M2.5 5.5A1.5 1.5 0 0 1 4 4h3.2l1.6 1.8H16A1.5 1.5 0 0 1 17.5 7.3v7.2A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5v-9Z'
+      }));
+      return svg;
+    }
+    case 'trash': {
+      const svg = createSvgNode('svg', {
+        viewBox: '0 0 20 20', width: 13, height: 13, fill: 'none', stroke: 'currentColor', 'stroke-width': '1.7'
+      });
+      svg.appendChild(createSvgNode('path', {
+        d: 'M4 5.5h12M8 5.5V4h4v1.5m-5.5 0 .6 10h5.8l.6-10',
+        'stroke-linecap': 'round'
+      }));
+      return svg;
+    }
     default:
-      return '';
+      return document.createDocumentFragment();
   }
 }
 
@@ -255,14 +327,14 @@ function initTelegram(tabId) {
     changed: 'The video or its controls changed. Reopen VidExt to check again.',
     requested: 'Download requested. Check Telegram for quality options or progress.'
   };
-  const port = chrome.tabs.connect(tabId, { name: 'telegram-viewer', frameId: 0 });
+  const port = api.tabs.connect(tabId, { name: 'telegram-viewer', frameId: 0 });
   port.onMessage.addListener((state) => {
     status.textContent = messages[state];
     button.classList.toggle('hidden', state !== 'ready');
   });
   port.onDisconnect.addListener(() => {
     button.classList.add('hidden');
-    status.textContent = chrome.runtime.lastError
+    status.textContent = (port.error || api.runtime.lastError)
       ? 'Reload Telegram Web and reopen VidExt to connect.'
       : messages.changed;
   });
@@ -275,20 +347,20 @@ function initTelegram(tabId) {
 async function init() {
   await initTheme();
 
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const [tab] = await api.tabs.query({ active: true, currentWindow: true });
   if (tab) {
     currentTabId = tab.id;
     initSidebar(tab);
     isTelegram = /^https:\/\/(web|webk|webz)\.telegram\.org\//.test(tab.url || '');
     if (isTelegram) initTelegram(tab.id);
-    if (canRecordTab(tab) && chrome.tabCapture) {
+    if (canRecordTab(tab) && api.tabCapture) {
       const record = document.getElementById('record-tab');
       record.classList.remove('hidden');
       record.addEventListener('click', async () => {
         record.disabled = true;
         try {
-          await chrome.windows.create({
-            url: chrome.runtime.getURL(`src/recorder.html#${tab.id}`),
+          await api.windows.create({
+            url: api.runtime.getURL(`src/recorder.html#${tab.id}`),
             type: 'popup',
             width: 500,
             height: 510
@@ -332,6 +404,14 @@ async function init() {
   });
 
   elBtnOpenFolder.addEventListener('click', () => {
+    if (api.downloads?.showDefaultFolder) {
+      try {
+        api.downloads.showDefaultFolder();
+        return;
+      } catch {
+        // Fall through to background
+      }
+    }
     sendBg({ type: 'SHOW_DOWNLOADS_FOLDER' });
   });
 
@@ -342,7 +422,7 @@ async function init() {
     showToast(res.cleared ? 'Cleared completed downloads' : 'No completed downloads');
   });
 
-  chrome.runtime.onMessage.addListener((message) => {
+  api.runtime.onMessage.addListener((message) => {
     if (!message || message.target !== 'popup') return;
     if (message.type === 'STATE_UPDATED') {
       if (message.tabId === currentTabId || message.tabId === -1) {
@@ -566,7 +646,7 @@ function renderMedia() {
     const editBtn = document.createElement('button');
     editBtn.className = 'mini-icon-btn';
     editBtn.title = 'Rename file';
-    editBtn.innerHTML = createIconSvg('edit');
+    editBtn.appendChild(createIconElement('edit'));
     editBtn.addEventListener('click', () => {
       editingUrls.add(item.url);
       renderMedia();
@@ -621,7 +701,7 @@ function renderMedia() {
     const copyBtn = document.createElement('button');
     copyBtn.className = 'mini-icon-btn';
     copyBtn.title = 'Copy stream URL';
-    copyBtn.innerHTML = createIconSvg('copy');
+    copyBtn.appendChild(createIconElement('copy'));
     copyBtn.addEventListener('click', async () => {
       try {
         await navigator.clipboard.writeText(item.url);
@@ -634,7 +714,9 @@ function renderMedia() {
 
     const dlBtn = document.createElement('button');
     dlBtn.className = 'btn-download';
-    dlBtn.innerHTML = `${createIconSvg('download')}<span>Download</span>`;
+    const dlLabel = document.createElement('span');
+    dlLabel.textContent = 'Download';
+    dlBtn.append(createIconElement('download'), dlLabel);
     dlBtn.disabled = item.kind === 'dash' && !item.dashInfo;
     dlBtn.addEventListener('click', () => handleDownloadItem(item, selectedOpt, stem, dlBtn));
     right.appendChild(dlBtn);
@@ -794,7 +876,7 @@ function renderJobs() {
       const delBtn = document.createElement('button');
       delBtn.className = 'mini-icon-btn';
       delBtn.title = 'Dismiss from list';
-      delBtn.innerHTML = createIconSvg('trash');
+      delBtn.appendChild(createIconElement('trash'));
       delBtn.addEventListener('click', async () => {
         await sendBg({ type: 'DISMISS_JOB', jobId: job.jobId });
         await refreshState();
@@ -807,18 +889,33 @@ function renderJobs() {
 
         const playBtn = document.createElement('button');
         playBtn.className = 'btn-play';
-        playBtn.innerHTML = `${createIconSvg('play')}<span>Play</span>`;
+        const playLabel = document.createElement('span');
+        playLabel.textContent = 'Play';
+        playBtn.append(createIconElement('play'), playLabel);
         playBtn.title = 'Open downloaded file';
         playBtn.addEventListener('click', () => {
-          sendBg({ type: 'OPEN_DOWNLOAD', downloadId: job.downloadId });
+          // Firefox requires downloads.open() to run directly inside a user input handler.
+          if (api.downloads?.open) {
+            Promise.resolve(api.downloads.open(job.downloadId)).catch(() => {
+              sendBg({ type: 'OPEN_DOWNLOAD', downloadId: job.downloadId });
+            });
+          } else {
+            sendBg({ type: 'OPEN_DOWNLOAD', downloadId: job.downloadId });
+          }
         });
 
         const folderBtn = document.createElement('button');
         folderBtn.className = 'btn-play-folder';
-        folderBtn.innerHTML = createIconSvg('folder');
+        folderBtn.appendChild(createIconElement('folder'));
         folderBtn.title = 'Show in folder';
         folderBtn.addEventListener('click', () => {
-          sendBg({ type: 'SHOW_DOWNLOAD', downloadId: job.downloadId });
+          if (api.downloads?.show) {
+            Promise.resolve(api.downloads.show(job.downloadId)).catch(() => {
+              sendBg({ type: 'SHOW_DOWNLOAD', downloadId: job.downloadId });
+            });
+          } else {
+            sendBg({ type: 'SHOW_DOWNLOAD', downloadId: job.downloadId });
+          }
         });
 
         playGroup.append(playBtn, folderBtn);

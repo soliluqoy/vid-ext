@@ -10,8 +10,11 @@ import {
 } from './shared/media-utils.js';
 
 // Keep native replies even after Violentmonkey installs its own message codec.
-const sendRuntime = chrome.runtime.sendMessage.bind(chrome.runtime);
-const sendTab = chrome.tabs.sendMessage.bind(chrome.tabs);
+const api = globalThis.browser?.runtime ? globalThis.browser : chrome;
+const isBrowserNamespace = Boolean(globalThis.browser?.runtime);
+const toolbarAction = api.action || api.browserAction;
+const sendRuntime = api.runtime.sendMessage.bind(api.runtime);
+const sendTab = api.tabs.sendMessage.bind(api.tabs);
 const MAX_ITEMS_PER_TAB = 60;
 const OFFSCREEN_PATH = globalThis.__VIDEXT_OFFSCREEN_PATH__ || 'src/offscreen.html';
 const TELEGRAM_ORIGINS = new Set([
@@ -40,48 +43,50 @@ function ensureHydrated() {
 }
 
 async function restoreSession() {
-  try {
-    const data = await chrome.storage.session.get([
-      STORAGE_KEY_MEDIA,
-      STORAGE_KEY_PAGE_META,
-      STORAGE_KEY_THUMBS,
-      STORAGE_KEY_JOBS
-    ]);
-    if (data[STORAGE_KEY_MEDIA]) {
-      for (const [tabIdStr, list] of Object.entries(data[STORAGE_KEY_MEDIA])) {
-        const tabId = Number(tabIdStr);
-        const map = new Map();
-        for (const item of list) map.set(item.url, item);
-        tabMediaMap.set(tabId, map);
-      }
-    }
-    if (data[STORAGE_KEY_PAGE_META]) {
-      for (const [tabIdStr, meta] of Object.entries(data[STORAGE_KEY_PAGE_META])) {
-        tabPageMetaMap.set(Number(tabIdStr), meta);
-      }
-    }
-    if (data[STORAGE_KEY_THUMBS]) {
-      for (const [tabIdStr, entries] of Object.entries(data[STORAGE_KEY_THUMBS])) {
-        tabThumbByIdMap.set(Number(tabIdStr), new Map(entries));
-      }
-    }
-    if (data[STORAGE_KEY_JOBS]) {
-      for (const [jobId, job] of Object.entries(data[STORAGE_KEY_JOBS])) {
-        activeJobs.set(jobId, job);
-        if (job.status === 'downloading' && Number.isInteger(job.downloadId)) {
-          trackedDownloads.set(job.downloadId, { jobId });
+  if (api.storage?.session) {
+    try {
+      const data = await api.storage.session.get([
+        STORAGE_KEY_MEDIA,
+        STORAGE_KEY_PAGE_META,
+        STORAGE_KEY_THUMBS,
+        STORAGE_KEY_JOBS
+      ]);
+      if (data[STORAGE_KEY_MEDIA]) {
+        for (const [tabIdStr, list] of Object.entries(data[STORAGE_KEY_MEDIA])) {
+          const tabId = Number(tabIdStr);
+          const map = new Map();
+          for (const item of list) map.set(item.url, item);
+          tabMediaMap.set(tabId, map);
         }
       }
+      if (data[STORAGE_KEY_PAGE_META]) {
+        for (const [tabIdStr, meta] of Object.entries(data[STORAGE_KEY_PAGE_META])) {
+          tabPageMetaMap.set(Number(tabIdStr), meta);
+        }
+      }
+      if (data[STORAGE_KEY_THUMBS]) {
+        for (const [tabIdStr, entries] of Object.entries(data[STORAGE_KEY_THUMBS])) {
+          tabThumbByIdMap.set(Number(tabIdStr), new Map(entries));
+        }
+      }
+      if (data[STORAGE_KEY_JOBS]) {
+        for (const [jobId, job] of Object.entries(data[STORAGE_KEY_JOBS])) {
+          activeJobs.set(jobId, job);
+          if (job.status === 'downloading' && Number.isInteger(job.downloadId)) {
+            trackedDownloads.set(job.downloadId, { jobId });
+          }
+        }
+      }
+    } catch {
+      // storage.session may be unavailable in restricted contexts
     }
-  } catch {
-    // storage.session may be unavailable in restricted contexts
   }
   refreshQueueBadge();
 }
 
 let persistTimer = null;
 function schedulePersist() {
-  if (persistTimer) return;
+  if (!api.storage?.session || persistTimer) return;
   persistTimer = setTimeout(async () => {
     persistTimer = null;
     try {
@@ -98,7 +103,7 @@ function schedulePersist() {
         serializedThumbs[String(tabId)] = Array.from(map.entries());
       }
       const serializedJobs = Object.fromEntries(activeJobs.entries());
-      await chrome.storage.session.set({
+      await api.storage.session.set({
         [STORAGE_KEY_MEDIA]: serializedMedia,
         [STORAGE_KEY_PAGE_META]: serializedMeta,
         [STORAGE_KEY_THUMBS]: serializedThumbs,
@@ -224,12 +229,14 @@ function refreshQueueBadge() {
   if (next === queueBadge) return;
   queueBadge = next;
   const count = next === '●' ? '' : next;
-  void chrome.action.setBadgeBackgroundColor({ color: '#15803d' });
-  void chrome.action.setBadgeTextColor({ color: '#ffffff' });
-  void chrome.action.setBadgeText({ text: count });
+  if (toolbarAction) {
+    void toolbarAction.setBadgeBackgroundColor({ color: '#15803d' });
+    void toolbarAction.setBadgeTextColor?.({ color: '#ffffff' });
+    void toolbarAction.setBadgeText({ text: count });
+  }
   void updateBadge();
   // Reset per-tab icon overrides too, including tabs whose media was cleared.
-  void chrome.tabs.query({}).then(tabs => {
+  void api.tabs.query({}).then(tabs => {
     for (const tab of tabs) void updateBadge(tab.id);
   });
 }
@@ -238,9 +245,12 @@ const statusIcons = new Map();
 async function makeStatusIcon(color) {
   const imageData = {};
   for (const size of [16, 32, 48]) {
-    const response = await fetch(chrome.runtime.getURL(`icons/icon${size}.png`));
+    const response = await fetch(api.runtime.getURL(`icons/icon${size}.png`));
     const bitmap = await createImageBitmap(await response.blob());
-    const ctx = new OffscreenCanvas(size, size).getContext('2d');
+    const canvas = typeof OffscreenCanvas !== 'undefined'
+      ? new OffscreenCanvas(size, size)
+      : Object.assign(document.createElement('canvas'), { width: size, height: size });
+    const ctx = canvas.getContext('2d');
     ctx.drawImage(bitmap, 0, 0, size, size);
     bitmap.close();
     ctx.scale(size / 16, size / 16);
@@ -262,16 +272,28 @@ function statusColor(tabId) {
 }
 
 async function updateBadge(tabId) {
-  if (tabId < 0) return;
+  if (tabId < 0 || !toolbarAction) return;
   const scope = tabId === undefined ? {} : { tabId };
   const color = statusColor(tabId);
   try {
     if (color && !statusIcons.has(color)) statusIcons.set(color, makeStatusIcon(color));
-    const icon = color ? await statusIcons.get(color) : { path: chrome.runtime.getManifest().action.default_icon };
-    if (color === statusColor(tabId)) await chrome.action.setIcon({ ...scope, ...icon });
+    const manifest = api.runtime.getManifest();
+    const defaultIcon = (manifest.action || manifest.browser_action)?.default_icon;
+    const icon = color ? await statusIcons.get(color) : { path: defaultIcon };
+    if (color === statusColor(tabId)) await toolbarAction.setIcon({ ...scope, ...icon });
   } catch {
     // Tab closed during the update.
   }
+}
+
+async function sendOffscreen(payload) {
+  if (globalThis.__VIDEXT_IN_PROCESS_OFFSCREEN__) {
+    const dispatch = globalThis.__VIDEXT_OFFSCREEN_DISPATCH__
+      || await globalThis.__VIDEXT_OFFSCREEN_READY__;
+    return dispatch({ target: 'offscreen', ...payload });
+  }
+  await ensureOffscreenDocument();
+  return sendRuntime({ target: 'offscreen', ...payload });
 }
 
 async function autoInspectHlsItem(tabId, item) {
@@ -280,13 +302,12 @@ async function autoInspectHlsItem(tabId, item) {
   inspectingUrls.add(key);
 
   try {
-    await ensureOffscreenDocument();
     const ruleId = await installTempRefererRule(item.referer);
     let response;
     try {
-      response = await sendRuntime({
-        target: 'offscreen',
+      response = await sendOffscreen({
         type: 'OFFSCREEN_INSPECT_HLS',
+        ruleId,
         url: item.url
       });
     } finally {
@@ -318,13 +339,12 @@ async function autoInspectDashItem(tabId, item) {
   inspectingUrls.add(key);
 
   try {
-    await ensureOffscreenDocument();
     const ruleId = await installTempRefererRule(item.referer);
     let response;
     try {
-      response = await sendRuntime({
-        target: 'offscreen',
+      response = await sendOffscreen({
         type: 'OFFSCREEN_INSPECT_DASH',
+        ruleId,
         url: item.url
       });
     } finally {
@@ -402,7 +422,7 @@ async function addMediaItem(tabId, candidate) {
 
   if (!pageTitle || !pageUrl) {
     try {
-      const tab = await chrome.tabs.get(tabId);
+      const tab = await api.tabs.get(tabId);
       if (!pageTitle && tab?.title) pageTitle = tab.title.replace(/^\(\d+\)\s*/, '').trim();
       if (!pageUrl && tab?.url && /^https?:\/\//i.test(tab.url)) pageUrl = tab.url;
       if (!favicon && tab?.favIconUrl) favicon = tab.favIconUrl;
@@ -443,15 +463,28 @@ async function addMediaItem(tabId, candidate) {
   }
 }
 
+function getRequestOrigin(details) {
+  if (details.initiator) return details.initiator;
+  const raw = details.originUrl || details.documentUrl || '';
+  if (!raw) return '';
+  if (raw.startsWith('moz-extension://') || raw.startsWith('chrome-extension://')) return raw;
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return '';
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Network Media Sniffer
 // ---------------------------------------------------------------------------
-chrome.webRequest.onHeadersReceived.addListener(
+api.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0) return;
+    const origin = getRequestOrigin(details);
     // Telegram's native downloader handles its own transfers, including local stream URLs.
-    if (TELEGRAM_ORIGINS.has(details.initiator)) return;
-    if (details.initiator && details.initiator.startsWith('chrome-extension://')) return;
+    if (TELEGRAM_ORIGINS.has(origin)) return;
+    if (origin.startsWith('chrome-extension://') || origin.startsWith('moz-extension://')) return;
 
     const headers = details.responseHeaders || [];
     let contentType = '';
@@ -492,12 +525,13 @@ chrome.webRequest.onHeadersReceived.addListener(
 // ---------------------------------------------------------------------------
 // Network Thumbnail Sniffer (maps media IDs -> poster/thumbnail image URLs)
 // ---------------------------------------------------------------------------
-chrome.webRequest.onHeadersReceived.addListener(
+api.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0) return;
-    if (TELEGRAM_ORIGINS.has(details.initiator)) return;
+    const origin = getRequestOrigin(details);
+    if (TELEGRAM_ORIGINS.has(origin)) return;
     if (details.statusCode < 200 || details.statusCode >= 300) return;
-    if (details.initiator && details.initiator.startsWith('chrome-extension://')) return;
+    if (origin.startsWith('chrome-extension://') || origin.startsWith('moz-extension://')) return;
 
     const url = details.url || '';
     if (/profile_images|profile_banners|avatar|emoji|favicon|sprite/i.test(url)) return;
@@ -544,7 +578,7 @@ chrome.webRequest.onHeadersReceived.addListener(
 // ---------------------------------------------------------------------------
 // Tab Lifecycle Cleanup
 // ---------------------------------------------------------------------------
-chrome.tabs.onRemoved.addListener(async (tabId) => {
+api.tabs.onRemoved.addListener(async (tabId) => {
   await ensureHydrated();
   const a = tabMediaMap.delete(tabId);
   const b = tabPageMetaMap.delete(tabId);
@@ -552,7 +586,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   if (a || b) schedulePersist();
 });
 
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
+api.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   if (changeInfo.status === 'loading' && changeInfo.url) {
     await ensureHydrated();
     const a = tabMediaMap.delete(tabId);
@@ -567,12 +601,13 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
 });
 
 // ---------------------------------------------------------------------------
-// Offscreen Document Management
+// Offscreen Document Management (Chrome MV3; Firefox MV2 runs in-process)
 // ---------------------------------------------------------------------------
 async function ensureOffscreenDocument() {
-  const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_PATH);
-  if (chrome.runtime.getContexts) {
-    const existing = await chrome.runtime.getContexts({
+  if (!api.offscreen?.createDocument) return;
+  const offscreenUrl = api.runtime.getURL(OFFSCREEN_PATH);
+  if (api.runtime.getContexts) {
+    const existing = await api.runtime.getContexts({
       contextTypes: ['OFFSCREEN_DOCUMENT'],
       documentUrls: [offscreenUrl]
     });
@@ -584,7 +619,7 @@ async function ensureOffscreenDocument() {
     return;
   }
 
-  creatingOffscreenPromise = chrome.offscreen.createDocument({
+  creatingOffscreenPromise = api.offscreen.createDocument({
     url: OFFSCREEN_PATH,
     reasons: globalThis.__VIDEXT_OFFSCREEN_REASONS__ || ['BLOBS'],
     justification: 'Inspect HLS/DASH manifests, download segments, and mux standard MP4 downloads in MV3.'
@@ -602,43 +637,95 @@ async function ensureOffscreenDocument() {
 // ---------------------------------------------------------------------------
 // Temporary Referer Header Rule (for extension-initiated fetches to CDNs)
 // ---------------------------------------------------------------------------
+const activeRefererRules = new Map(); // ruleId -> { referer, origin } (Firefox MV2 fallback)
+let refererListenerRegistered = false;
+
+function ensureFirefoxRefererListener() {
+  if (refererListenerRegistered || !api.webRequest?.onBeforeSendHeaders) return;
+  refererListenerRegistered = true;
+  const extPrefix = api.runtime.getURL('');
+  try {
+    api.webRequest.onBeforeSendHeaders.addListener(
+      (details) => {
+        if (details.tabId !== -1) return;
+        const origin = details.originUrl || details.documentUrl || '';
+        if (!origin.startsWith(extPrefix)) return;
+        // Only tagged media fetches participate, even when VM shares this page.
+        const headers = details.requestHeaders || [];
+        const marker = headers.find(h => h.name.toLowerCase() === 'x-vidext-rule');
+        if (!marker) return;
+        const rule = activeRefererRules.get(marker.value);
+        const requestHeaders = headers.filter(h => {
+          const name = h.name.toLowerCase();
+          return name !== 'x-vidext-rule' && (!rule || (name !== 'referer' && name !== 'origin'));
+        });
+        if (rule) {
+          requestHeaders.push({ name: 'Referer', value: rule.referer });
+          requestHeaders.push({ name: 'Origin', value: rule.origin });
+        }
+        return { requestHeaders };
+      },
+      {
+        urls: ['http://*/*', 'https://*/*'],
+        types: ['xmlhttprequest', 'other', 'media']
+      },
+      ['blocking', 'requestHeaders']
+    );
+  } catch {
+    refererListenerRegistered = false;
+  }
+}
+
 async function installTempRefererRule(refererUrl) {
-  if (!refererUrl || !chrome.declarativeNetRequest?.updateSessionRules) return null;
+  if (!refererUrl) return null;
   try {
     const parsed = new URL(refererUrl);
     if (!/^https?:$/i.test(parsed.protocol)) return null;
+    if (globalThis.__VIDEXT_IN_PROCESS_OFFSCREEN__) {
+      ensureFirefoxRefererListener();
+      if (!refererListenerRegistered) return null;
+      const ruleId = crypto.randomUUID();
+      activeRefererRules.set(ruleId, { referer: parsed.href, origin: parsed.origin });
+      return ruleId;
+    }
     const ruleId = nextDnrRuleId++;
     if (nextDnrRuleId > 19999) nextDnrRuleId = 10001;
 
-    await chrome.declarativeNetRequest.updateSessionRules({
-      addRules: [
-        {
-          id: ruleId,
-          priority: 1,
-          action: {
-            type: 'modifyHeaders',
-            requestHeaders: [
-              { header: 'Referer', operation: 'set', value: parsed.href },
-              { header: 'Origin', operation: 'set', value: parsed.origin }
-            ]
-          },
-          condition: {
-            tabIds: [-1],
-            resourceTypes: ['xmlhttprequest', 'other']
+    if (api.declarativeNetRequest?.updateSessionRules) {
+      await api.declarativeNetRequest.updateSessionRules({
+        addRules: [
+          {
+            id: ruleId,
+            priority: 1,
+            action: {
+              type: 'modifyHeaders',
+              requestHeaders: [
+                { header: 'Referer', operation: 'set', value: parsed.href },
+                { header: 'Origin', operation: 'set', value: parsed.origin }
+              ]
+            },
+            condition: {
+              tabIds: [-1],
+              resourceTypes: ['xmlhttprequest', 'other']
+            }
           }
-        }
-      ]
-    });
-    return ruleId;
+        ]
+      });
+      return ruleId;
+    }
+
+    return null;
   } catch {
     return null;
   }
 }
 
 async function removeTempRefererRule(ruleId) {
-  if (!ruleId || !chrome.declarativeNetRequest?.updateSessionRules) return;
+  if (!ruleId) return;
+  if (activeRefererRules.delete(ruleId)) return;
+  if (!api.declarativeNetRequest?.updateSessionRules) return;
   try {
-    await chrome.declarativeNetRequest.updateSessionRules({
+    await api.declarativeNetRequest.updateSessionRules({
       removeRuleIds: [ruleId]
     });
   } catch {
@@ -647,9 +734,9 @@ async function removeTempRefererRule(ruleId) {
 }
 
 // ---------------------------------------------------------------------------
-// Track Chrome Downloads (Direct, HLS, DASH) for Play / Show-in-Folder actions
+// Track Browser Downloads (Direct, HLS, DASH) for Play / Show-in-Folder actions
 // ---------------------------------------------------------------------------
-chrome.downloads.onChanged.addListener(async (delta) => {
+api.downloads.onChanged.addListener(async (delta) => {
   if (!delta.state) return;
   await ensureHydrated();
   const entry = trackedDownloads.get(delta.id);
@@ -676,8 +763,7 @@ chrome.downloads.onChanged.addListener(async (delta) => {
 
     await removeTempRefererRule(entry.ruleId);
     if (entry.blobUrl) {
-      sendRuntime({
-        target: 'offscreen',
+      sendOffscreen({
         type: 'OFFSCREEN_REVOKE_BLOB',
         blobUrl: entry.blobUrl
       }).catch(() => {});
@@ -689,7 +775,6 @@ chrome.downloads.onChanged.addListener(async (delta) => {
 // Download Job Starters (shared by initial trigger and Retry)
 // ---------------------------------------------------------------------------
 async function startHlsJob(message) {
-  await ensureOffscreenDocument();
   const jobId = `hls-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const ruleId = await installTempRefererRule(message.referer);
   if (ruleId) jobRuleIds.set(jobId, ruleId);
@@ -718,9 +803,9 @@ async function startHlsJob(message) {
   schedulePersist();
   notifyPopup(job.tabId);
 
-  sendRuntime({
-    target: 'offscreen',
+  sendOffscreen({
     type: 'OFFSCREEN_START_HLS',
+    ruleId,
     jobId,
     url: message.url,
     audioUrl: message.audioUrl || null,
@@ -739,7 +824,6 @@ async function startHlsJob(message) {
 }
 
 async function startDashJob(message) {
-  await ensureOffscreenDocument();
   const jobId = `dash-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const ruleId = await installTempRefererRule(message.referer);
   if (ruleId) jobRuleIds.set(jobId, ruleId);
@@ -768,9 +852,9 @@ async function startDashJob(message) {
   schedulePersist();
   notifyPopup(job.tabId);
 
-  sendRuntime({
-    target: 'offscreen',
+  sendOffscreen({
     type: 'OFFSCREEN_START_DASH',
+    ruleId,
     jobId,
     url: message.url,
     videoRepId: message.videoRepId || null,
@@ -794,7 +878,7 @@ async function startDirectJob(message) {
   let downloadId;
   let error = null;
   try {
-    downloadId = await chrome.downloads.download({
+    downloadId = await api.downloads.download({
       url: message.url,
       filename,
       conflictAction: 'uniquify'
@@ -830,13 +914,22 @@ async function startDirectJob(message) {
 // ---------------------------------------------------------------------------
 // Message Router
 // ---------------------------------------------------------------------------
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+if (globalThis.__VIDEXT_IN_PROCESS_OFFSCREEN__) {
+  globalThis.__VIDEXT_BACKGROUND_DISPATCH__ = (message) =>
+    handleBackgroundMessage(message, {}).catch((err) => ({ ok: false, error: err?.message || String(err) }));
+}
+
+api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || message.target !== 'background') return;
 
-  handleBackgroundMessage(message, sender)
-    .then((result) => sendResponse(result))
-    .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+  const promise = handleBackgroundMessage(message, sender)
+    .catch((err) => ({ ok: false, error: err?.message || String(err) }));
 
+  if (isBrowserNamespace) {
+    return promise;
+  }
+
+  promise.then((result) => sendResponse(result));
   return true;
 });
 
@@ -988,7 +1081,7 @@ async function handleBackgroundMessage(message, sender) {
         job.phase = 'Cancelled';
         job.bytesPerSec = 0;
         if (job.downloadId) {
-          chrome.downloads.cancel(job.downloadId).catch(() => {});
+          Promise.resolve(api.downloads.cancel(job.downloadId)).catch(() => {});
         }
         schedulePersist();
         notifyPopup(job.tabId);
@@ -998,8 +1091,7 @@ async function handleBackgroundMessage(message, sender) {
         jobRuleIds.delete(message.jobId);
         await removeTempRefererRule(ruleId);
       }
-      sendRuntime({
-        target: 'offscreen',
+      sendOffscreen({
         type: 'OFFSCREEN_CANCEL_JOB',
         jobId: message.jobId
       }).catch(() => {});
@@ -1017,20 +1109,20 @@ async function handleBackgroundMessage(message, sender) {
 
     case 'OPEN_DOWNLOAD': {
       if (typeof message.downloadId === 'number') {
-        await chrome.downloads.open(message.downloadId);
+        await api.downloads.open(message.downloadId);
       }
       return { ok: true };
     }
 
     case 'SHOW_DOWNLOAD': {
       if (typeof message.downloadId === 'number') {
-        chrome.downloads.show(message.downloadId);
+        api.downloads.show(message.downloadId);
       }
       return { ok: true };
     }
 
     case 'SHOW_DOWNLOADS_FOLDER': {
-      chrome.downloads.showDefaultFolder();
+      api.downloads.showDefaultFolder();
       return { ok: true };
     }
 
@@ -1057,8 +1149,7 @@ async function handleBackgroundMessage(message, sender) {
       await removeTempRefererRule(ruleId);
 
       if (!job || job.status === 'cancelled') {
-        sendRuntime({
-          target: 'offscreen',
+        sendOffscreen({
           type: 'OFFSCREEN_REVOKE_BLOB',
           blobUrl: message.blobUrl
         }).catch(() => {});
@@ -1076,7 +1167,7 @@ async function handleBackgroundMessage(message, sender) {
       notifyPopup(job.tabId);
 
       try {
-        const downloadId = await chrome.downloads.download({
+        const downloadId = await api.downloads.download({
           url: message.blobUrl,
           filename,
           conflictAction: 'uniquify'
@@ -1089,9 +1180,8 @@ async function handleBackgroundMessage(message, sender) {
         });
       } catch (err) {
         job.status = 'error';
-        job.error = err?.message || 'Chrome could not save the file';
-        sendRuntime({
-          target: 'offscreen',
+        job.error = err?.message || 'Browser could not save the file';
+        sendOffscreen({
           type: 'OFFSCREEN_REVOKE_BLOB',
           blobUrl: message.blobUrl
         }).catch(() => {});

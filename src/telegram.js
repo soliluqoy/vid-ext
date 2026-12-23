@@ -1,6 +1,7 @@
 // Only the top-level Telegram Web viewer participates. Keep media URLs and
 // element references in this document for the lifetime of the popup.
 (() => {
+  const api = globalThis.browser?.runtime ? globalThis.browser : chrome;
   // Match each client's primary activation event. Sending both risks
   // toggling a transfer back off when the control changes to Cancel.
   const viewers = [
@@ -48,8 +49,8 @@
     return { status: 'ready', event: layout.event, button: buttons[0], video, src: video.currentSrc || video.src };
   }
 
-  chrome.runtime.onConnect.addListener((port) => {
-    if (port.name !== 'telegram-viewer' || port.sender?.id !== chrome.runtime.id) return;
+  api.runtime.onConnect.addListener((port) => {
+    if (port.name !== 'telegram-viewer' || port.sender?.id !== api.runtime.id) return;
     const initial = inspectViewer();
     port.postMessage(initial.status);
     if (initial.status !== 'ready') return;

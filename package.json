@@ -6,6 +6,9 @@
   "scripts": {
     "test": "node --test tests/*.test.js",
     "build:vm": "cd vendor/violentmonkey && npx --yes pnpm@12.26.0 run build:mv3",
-    "build": "node scripts/build.mjs"
+    "build:vm:firefox": "cd vendor/violentmonkey && npx --yes pnpm@12.26.0 run build",
+    "build": "node scripts/build.mjs",
+    "build:firefox": "node scripts/build.mjs --target=firefox",
+    "build:all": "node scripts/build.mjs --target=all"
   }
 }
