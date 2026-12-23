@@ -9,6 +9,7 @@
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
+  "side_panel": { "default_path": "src/sidepanel.html" },
   "action": {
     "default_popup": "src/popup.html",
     "default_title": "VidExt Media Downloader",
@@ -53,6 +54,7 @@
     "downloads",
     "storage",
     "tabs",
+    "sidePanel",
     "tabCapture",
     "offscreen",
     "declarativeNetRequest"

@@ -241,6 +241,23 @@ export function deriveTitle(pageTitle, url) {
 /**
  * Human-readable byte size formatting.
  */
+export function isItemDownloadable(item) {
+  if (item.kind === 'hls' && (item.hlsInfo?.encrypted || item.hlsInfo?.isLive)) return false;
+  if (item.kind === 'dash' && (!item.dashInfo || item.dashInfo.drmProtected || item.dashInfo.isLive)) return false;
+  return true;
+}
+
+export function getQueueBadge(jobs) {
+  let active = 0;
+  let failed = false;
+  for (const job of jobs) {
+    if (job.status === 'downloading') active++;
+    if (job.status === 'error') failed = true;
+  }
+  if (active) return active > 99 ? '99+' : String(active);
+  return failed ? '●' : '';
+}
+
 export function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return '';
   const units = ['B', 'KB', 'MB', 'GB'];

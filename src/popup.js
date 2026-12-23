@@ -2,6 +2,7 @@ import { canRecordTab } from './shared/capture.js';
 import {
   formatBytes,
   formatSpeed,
+  isItemDownloadable,
   sanitizeFilename
 } from './shared/media-utils.js';
 
@@ -25,8 +26,8 @@ const elToolbarCount = document.getElementById('toolbar-count');
 const elBtnForceDetect = document.getElementById('btn-force-detect');
 const elBtnDismissHelper = document.getElementById('btn-dismiss-helper');
 const elBtnOpenFolder = document.getElementById('btn-open-folder');
-const elBtnClearAll = document.getElementById('btn-clear-all');
-const elBtnTheme = document.getElementById('btn-theme');
+const elBtnClearCompleted = document.getElementById('btn-clear-completed');
+const elBtnSidebar = document.getElementById('btn-sidebar');
 const elToast = document.getElementById('toast');
 
 let toastTimer = null;
@@ -51,15 +52,26 @@ async function initTheme() {
   }
 }
 
-async function toggleTheme() {
-  const cur = document.documentElement.getAttribute('data-theme') || 'light';
-  const next = cur === 'dark' ? 'light' : 'dark';
-  document.documentElement.setAttribute('data-theme', next);
-  try {
-    await chrome.storage.local.set({ vidext_theme: next });
-  } catch {
-    // ignore
+function initSidebar(tab) {
+  if (!document.body.classList.contains('sidepanel')) {
+    elBtnSidebar.addEventListener('click', async () => {
+      try {
+        await chrome.sidePanel.open({ windowId: tab.windowId });
+        window.close();
+      } catch (err) {
+        showToast(err.message || 'Could not open side panel');
+      }
+    });
+    return;
   }
+
+  // Rebind tab-specific controls, including recording and Telegram, on navigation.
+  chrome.tabs.onActivated.addListener(({ windowId, tabId }) => {
+    if (windowId === tab.windowId && tabId !== tab.id) location.reload();
+  });
+  chrome.tabs.onUpdated.addListener((id, change) => {
+    if (id === tab.id && change.status === 'complete') location.reload();
+  });
 }
 
 function formatOverlayDuration(seconds) {
@@ -217,6 +229,10 @@ function getItemOutputExt(item, selectedOpt) {
 
 function itemMatchesFilter(item) {
   if (activeFilter === 'all') return true;
+  return activeFilter === 'audio' ? isAudioItem(item) : !isAudioItem(item);
+}
+
+function isAudioItem(item) {
   const isAudio =
     item.kind === 'audio' ||
     item.hlsInfo?.mediaKind === 'audio' ||
@@ -224,7 +240,7 @@ function itemMatchesFilter(item) {
       item.dashInfo &&
       (item.dashInfo.videoVariants?.length || 0) === 0 &&
       (item.dashInfo.audioTracks?.length || 0) > 0);
-  return activeFilter === 'audio' ? isAudio : !isAudio;
+  return isAudio;
 }
 
 function initTelegram(tabId) {
@@ -262,20 +278,9 @@ async function init() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab) {
     currentTabId = tab.id;
+    initSidebar(tab);
     isTelegram = /^https:\/\/(web|webk|webz)\.telegram\.org\//.test(tab.url || '');
     if (isTelegram) initTelegram(tab.id);
-    const btnUserscripts = document.getElementById('btn-userscripts');
-    if (btnUserscripts) {
-      const vmDashboardUrl = chrome.runtime.getURL('options/index.html');
-      fetch(vmDashboardUrl, { method: 'HEAD' }).then((res) => {
-        if (res.ok) {
-          btnUserscripts.classList.remove('hidden');
-          btnUserscripts.addEventListener('click', () => {
-            chrome.tabs.create({ url: vmDashboardUrl });
-          });
-        }
-      }).catch(() => {});
-    }
     if (canRecordTab(tab) && chrome.tabCapture) {
       const record = document.getElementById('record-tab');
       record.classList.remove('hidden');
@@ -308,8 +313,6 @@ async function init() {
 
   elBtnDownloadAll.addEventListener('click', handleDownloadAll);
 
-  await refreshState();
-
   elBtnForceDetect.addEventListener('click', async () => {
     if (currentTabId === null) return;
     elBtnForceDetect.disabled = true;
@@ -332,15 +335,12 @@ async function init() {
     sendBg({ type: 'SHOW_DOWNLOADS_FOLDER' });
   });
 
-  elBtnClearAll.addEventListener('click', async () => {
-    if (currentTabId === null) return;
-    await sendBg({ type: 'CLEAR_TAB_MEDIA', tabId: currentTabId });
-    await sendBg({ type: 'CLEAR_COMPLETED_JOBS', tabId: currentTabId });
+  elBtnClearCompleted.addEventListener('click', async () => {
+    const res = await sendBg({ type: 'CLEAR_COMPLETED_JOBS' });
+    if (!res?.ok) return showToast('Could not clear completed downloads');
     await refreshState();
-    showToast('Cleared list');
+    showToast(res.cleared ? 'Cleared completed downloads' : 'No completed downloads');
   });
-
-  elBtnTheme.addEventListener('click', toggleTheme);
 
   chrome.runtime.onMessage.addListener((message) => {
     if (!message || message.target !== 'popup') return;
@@ -352,16 +352,29 @@ async function init() {
       }
     }
   });
+  await refreshState();
 }
 
 async function refreshState() {
   if (currentTabId === null) return;
-  const res = await sendBg({ type: 'GET_TAB_STATE', tabId: currentTabId });
-  if (!res?.ok) return;
+  const res = await sendBg({ type: 'GET_TAB_STATE', tabId: currentTabId }).catch(() => null);
+  if (!res?.ok) {
+    elToolbarCount.textContent = 'Unavailable';
+    showToast('Could not read detected media. Reload VidExt and refresh the page.');
+    return;
+  }
   currentItems = isTelegram ? [] : (res.items || []);
   currentJobs = res.jobs || [];
   elToolbarCount.textContent = isTelegram ? 'Telegram viewer' : `${currentItems.length} detected`;
   elFilterBar.classList.toggle('hidden', currentItems.length < 2);
+  if (currentItems.length < 2) activeFilter = 'all';
+  const audio = currentItems.filter(isAudioItem).length;
+  const counts = { all: currentItems.length, video: currentItems.length - audio, audio };
+  for (const btn of elFilterBar.querySelectorAll('.filter-pill')) {
+    const filter = btn.dataset.filter;
+    btn.textContent = `${filter[0].toUpperCase()}${filter.slice(1)} ${counts[filter]}`;
+    btn.classList.toggle('active', activeFilter === filter);
+  }
   renderMedia();
   renderJobs();
 }
@@ -373,12 +386,6 @@ function getEffectiveStem(item, indexAmongDuplicates, duplicateTotal) {
     return `${item.title} (${indexAmongDuplicates + 1})`;
   }
   return item.title;
-}
-
-function isItemDownloadable(item) {
-  if (item.kind === 'hls' && (item.hlsInfo?.encrypted || item.hlsInfo?.isLive)) return false;
-  if (item.kind === 'dash' && (!item.dashInfo || item.dashInfo.drmProtected || item.dashInfo.isLive)) return false;
-  return true;
 }
 
 async function handleDownloadAll() {

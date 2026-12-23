@@ -1,6 +1,6 @@
 # VidExt — Media, HLS & DASH Downloader (Chrome MV3)
 
-A lightweight, pure client-side Chrome Manifest V3 extension that detects and downloads standard, **non-DRM** web media directly inside Chrome — with **no backend server** and **no build step** required.
+A lightweight, pure client-side Chrome Manifest V3 extension that detects and downloads standard, **non-DRM** web media directly inside Chrome — with **no backend server** required.
 
 ## Features
 - **Automatic media detection** via `chrome.webRequest` (network traffic) and deep DOM + open Shadow DOM scanning (`<video>`, `<audio>`, `<source>`).
@@ -13,23 +13,22 @@ A lightweight, pure client-side Chrome Manifest V3 extension that detects and do
   - Auto-inspects VOD DASH manifests (`SegmentTemplate` + `SegmentTimeline`, fixed-duration templates, `SegmentList`, and single-file `BaseURL`).
   - Downloads selected video resolution + matching audio track concurrently and muxes them into a single standard `.mp4` (or `.m4a` audio-only).
 - **Polished Popup UI & Queue**:
-  - Video thumbnails with site favicon & duration overlay, inline filename renaming, quality/audio-only dropdown, filter pills (`All` / `Video` / `Audio`), live transfer speed, **Cancel** / **Retry**, **Play** & **Show in Folder**, and Light/Dark theme toggle.
+  - Video thumbnails with site favicon & duration overlay, inline filename renaming, quality/audio-only dropdown, filter pills (`All` / `Video` / `Audio`), live transfer speed, **Cancel** / **Retry**, **Play** & **Show in Folder**, and **Open in side panel** to keep the media list visible while switching tabs. Close the panel with Chrome’s × button.
 - **Strict DRM / Encryption handling**: Automatically flags encrypted HLS (`#EXT-X-KEY`), DRM-protected DASH (`<ContentProtection>`), and live streams as unsupported.
 
 ## Install in Chrome (Load Unpacked)
 
-### Standalone VidExt (includes native Telegram Media Downloader)
-1. Open Chrome and navigate to `chrome://extensions`.
-2. Turn on **Developer mode** (top-right toggle).
-3. Click **Load unpacked** and select `c:\zsolusi\vid-ext`.
-4. Pin **VidExt** to your Chrome toolbar.
-
-### Combined Build (VidExt + Violentmonkey + Telegram Media Downloader)
+### Combined build (VidExt + Violentmonkey + Telegram Media Downloader)
 ```powershell
 npm run build
 ```
-Then load `c:\zsolusi\vid-ext\dist` as an unpacked extension in `chrome://extensions`.
-- The **Userscripts** button (`</>`) in VidExt's popup toolbar opens the integrated **Violentmonkey** dashboard (`options/index.html`).
+1. Open `chrome://extensions` and enable **Developer mode**.
+2. Disable any old standalone VidExt loaded from `C:\zsolusi\vid-ext`. The root contains only the build template `manifest.base.json`.
+3. **Load unpacked** from `C:\zsolusi\vid-ext\dist` only, or click **Reload** on the existing combined extension. Pin it and refresh open pages.
+
+The toolbar shows a green count for active downloads, otherwise a red dot for unresolved failures, otherwise a blue dot for downloadable media on this tab. Clear or retry failed jobs to dismiss the warning. Media counts appear in the popup.
+
+- The trash button clears completed downloads from the list without deleting files or detected media. Access Violentmonkey through Chrome’s **Extension options**.
 - `src/userscripts/tel_download.js` (from `zsolusi/telegram-media-downloader`, GPLv3) is injected natively on `web.telegram.org`, `webk.telegram.org`, and `webz.telegram.org`, and also exposed at `userscripts/tel_download.user.js`.
 - Violentmonkey's `sw.js` and VidExt's classic background bundle share one MV3 service worker (`sw-combined.js`) and one offscreen document (`offscreen/index.html`).
 

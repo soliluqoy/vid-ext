@@ -67,9 +67,26 @@ function main() {
   fs.rmSync(outDir, { recursive: true, force: true });
   copyDir(vmDistDir, outDir);
 
+  // Suppress toolbar writes only in the bundled VM worker. Keep its internal
+  // script accounting and promise-based call sites intact.
+  const workerPath = path.join(outDir, 'sw.js');
+  const setters = new Set(['setBadgeText', 'setBadgeBackgroundColor', 'setIcon', 'setTitle']);
+  const worker = fs.readFileSync(workerPath, 'utf8').replace(
+    /[\w$]+\.(setBadgeText|setBadgeBackgroundColor|setIcon|setTitle)\(/g,
+    (_, method) => {
+      setters.delete(method);
+      return '(async () => {})(';
+    }
+  );
+  if (setters.size) throw new Error(`Review VM toolbar integration: missing ${[...setters]}`);
+  fs.writeFileSync(workerPath, worker);
+
   console.log('[build] Overlaying VidExt sources and icons...');
   copyDir(path.join(rootDir, 'src'), path.join(outDir, 'src'));
   copyDir(path.join(rootDir, 'icons'), path.join(outDir, 'icons'));
+  // Share markup and controls, but give Chrome a distinct side panel page.
+  const popup = fs.readFileSync(path.join(outDir, 'src', 'popup.html'), 'utf8');
+  fs.writeFileSync(path.join(outDir, 'src', 'sidepanel.html'), popup.replace('<body>', '<body class="sidepanel">'));
 
   // Also expose tel_download.user.js at a conventional userscript path.
   const userscriptsOut = path.join(outDir, 'userscripts');
@@ -84,7 +101,18 @@ function main() {
   const combinedSw = [
     "globalThis.__VIDEXT_OFFSCREEN_PATH__ = 'offscreen/index.html';",
     "globalThis.__VIDEXT_OFFSCREEN_REASONS__ = ['BLOBS', 'CLIPBOARD', 'WORKERS'];",
-    "importScripts('sw.js', 'vidext-bg.js');",
+    // Register VidExt with Chrome's native callback API before VM wraps it.
+    "importScripts('vidext-bg.js');",
+    // VM may otherwise reply to unrelated messages while its startup is pending.
+    '(() => {',
+    '  const event = chrome.runtime.onMessage;',
+    '  const add = event.addListener.bind(event);',
+    '  event.addListener = listener => add((message, sender, reply) => {',
+    "    if (['background', 'offscreen', 'popup', 'content'].includes(message?.target)) return;",
+    '    return listener(message, sender, reply);',
+    '  });',
+    '})();',
+    "importScripts('sw.js');",
     ''
   ].join('\n');
   fs.writeFileSync(path.join(outDir, 'sw-combined.js'), combinedSw, 'utf8');
@@ -101,7 +129,7 @@ function main() {
   }
 
   // Merge manifests.
-  const vidextManifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'manifest.json'), 'utf8'));
+  const vidextManifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'manifest.base.json'), 'utf8'));
   const vmManifest = JSON.parse(fs.readFileSync(path.join(vmDistDir, 'manifest.json'), 'utf8'));
 
   const permissions = Array.from(new Set([
@@ -126,6 +154,7 @@ function main() {
     incognito: vmManifest.incognito || 'split',
     icons: vidextManifest.icons,
     action: vidextManifest.action,
+    side_panel: vidextManifest.side_panel,
     background: {
       service_worker: 'sw-combined.js'
     },
